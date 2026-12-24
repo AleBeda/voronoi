@@ -115,8 +115,12 @@ impl App {
             label.id
         });
         ui.add_space(2.0);
+        let id = egui::Id::unique("command");
+        if ui.memory(|memory| memory.has_focus(id)) {
+            ui.input_mut(|input| input.events.iter_mut().for_each(use_terminal_key));
+        }
         let edit = egui::TextEdit::multiline(&mut self.command)
-            .id_salt("command")
+            .id(id)
             .font(egui::TextStyle::Monospace)
             .text_color(TERMINAL_TEXT)
             .background_color(TERMINAL_BACKGROUND)
@@ -124,7 +128,13 @@ impl App {
             .desired_rows(4)
             // A line break would end the command in a terminal.
             .return_key(None);
-        if ui.add(edit).labelled_by(label.inner).changed() {
+        let response = ui.scope(|ui| {
+            // The pane is dark in light mode too, so its cursor must be bright.
+            *ui.visuals_mut() = egui::Visuals::dark();
+            ui.visuals_mut().text_cursor.stroke = egui::Stroke::new(2.0, Color32::WHITE);
+            ui.add(edit).labelled_by(label.inner)
+        });
+        if response.inner.changed() {
             match Config::from_command(&self.command) {
                 Ok(config) => {
                     self.config = config;
@@ -556,6 +566,34 @@ impl eframe::App for App {
     }
 }
 
+/// Translate terminal keys that text fields lack or treat differently. Text
+/// fields stop at the ends of a wrapped row, terminals at those of the command.
+fn use_terminal_key(event: &mut egui::Event) {
+    use egui::{Key, Modifiers};
+    let egui::Event::Key { key, modifiers, .. } = event else {
+        return;
+    };
+    let shift = Modifiers {
+        shift: modifiers.shift,
+        ..Modifiers::NONE
+    };
+    let (ctrl, command) = (modifiers.ctrl, modifiers.mac_cmd);
+    match *key {
+        Key::A if ctrl => (*key, *modifiers) = (Key::ArrowUp, Modifiers::COMMAND),
+        Key::E if ctrl => (*key, *modifiers) = (Key::ArrowDown, Modifiers::COMMAND),
+        Key::D if ctrl => (*key, *modifiers) = (Key::Delete, Modifiers::NONE),
+        Key::Home => (*key, *modifiers) = (Key::ArrowUp, Modifiers::COMMAND | shift),
+        Key::End => (*key, *modifiers) = (Key::ArrowDown, Modifiers::COMMAND | shift),
+        Key::ArrowLeft if command => {
+            (*key, *modifiers) = (Key::ArrowUp, Modifiers::COMMAND | shift);
+        }
+        Key::ArrowRight if command => {
+            (*key, *modifiers) = (Key::ArrowDown, Modifiers::COMMAND | shift);
+        }
+        _ => {}
+    }
+}
+
 /// Show a file dialog without blocking, and send the chosen path when it closes.
 ///
 /// The window library aborts if a dialog processes events while the UI is being
@@ -731,6 +769,63 @@ mod tests {
     }
 
     #[test]
+    fn command_pane_uses_terminal_keys() {
+        use egui::{Key, Modifiers};
+        const CMD: Modifiers = Modifiers {
+            mac_cmd: true,
+            command: true,
+            ..Modifiers::NONE
+        };
+        let mut harness = harness();
+        harness.ctx.set_os(egui::os::OperatingSystem::Mac);
+        harness.run_steps(2);
+        harness
+            .get_by_role_and_label(Role::MultilineTextInput, "Command")
+            .click();
+        harness.run_steps(2);
+        let length = harness.state().command.chars().count();
+        let cursor = |harness: &Harness<App>| {
+            let state =
+                egui::text_edit::TextEditState::load(&harness.ctx, egui::Id::unique("command"));
+            state.unwrap().cursor.char_range().unwrap().primary.index.0
+        };
+        // The command wraps, so these must cross rows.
+        for (modifiers, key, expected) in [
+            (Modifiers::CTRL, Key::A, 0),
+            (Modifiers::CTRL, Key::E, length),
+            (CMD, Key::ArrowLeft, 0),
+            (CMD, Key::ArrowRight, length),
+            (Modifiers::NONE, Key::Home, 0),
+            (Modifiers::NONE, Key::End, length),
+            (Modifiers::CTRL, Key::A, 0),
+            (Modifiers::ALT, Key::ArrowRight, "voronoi".len()),
+            (Modifiers::CTRL, Key::F, "voronoi".len() + 1),
+            (Modifiers::CTRL, Key::B, "voronoi".len()),
+            (Modifiers::ALT, Key::ArrowLeft, 0),
+        ] {
+            harness.key_press_modifiers(modifiers, key);
+            harness.run_steps(2);
+            assert_eq!(cursor(&harness), expected, "{modifiers:?} {key:?}");
+        }
+
+        harness.key_press_modifiers(Modifiers::CTRL, Key::D);
+        harness.run_steps(2);
+        assert!(harness.state().command.starts_with("oronoi --density"));
+        harness.key_press_modifiers(Modifiers::CTRL, Key::K);
+        harness.run_steps(2);
+        assert_eq!(harness.state().command, "");
+        harness.event(egui::Event::Text("voronoi --seed 12".into()));
+        harness.run_steps(2);
+        assert_eq!(harness.state().config.seed, 12);
+        harness.key_press_modifiers(Modifiers::CTRL, Key::W);
+        harness.run_steps(2);
+        assert_eq!(harness.state().command, "voronoi --seed ");
+        harness.key_press_modifiers(Modifiers::CTRL, Key::U);
+        harness.run_steps(2);
+        assert_eq!(harness.state().command, "");
+    }
+
+    #[test]
     fn invalid_sweep_is_reported() {
         let mut harness = harness();
         harness.get_by_label("Sweep seed").click();
@@ -779,7 +874,11 @@ mod tests {
             "voronoi --density 300 --wrap torus --seed 77 --sweep density=50:200:50 -o a.png -o a.svg",
         );
         wait_for_preview(&mut harness);
+        harness.ctx.set_theme(egui::Theme::Light);
         harness.run_steps(2);
+        // Moving the cursor restarts its blinking, so that it is visible.
+        harness.key_press(egui::Key::ArrowLeft);
+        harness.run_steps(1);
         let path = std::env::var("VORONOI_SCREENSHOT").unwrap();
         harness.render().unwrap().save(path).unwrap();
     }
