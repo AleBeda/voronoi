@@ -428,6 +428,13 @@ impl App {
                     self.load_palette();
                 }
             }
+            if ui.button("Load TOML file…").clicked() {
+                open_dialog(ui.ctx(), &self.chosen_sender, FileUse::Palette, || {
+                    rfd::AsyncFileDialog::new()
+                        .add_filter("TOML", &["toml"])
+                        .pick_file()
+                });
+            }
         });
         let from_file = self.config.palette_file.is_some();
         if let Some(path) = &self.config.palette_file {
@@ -490,13 +497,6 @@ impl App {
                 .response
                 .labelled_by(label.id);
         });
-        if ui.button("Load TOML file…").clicked() {
-            open_dialog(ui.ctx(), &self.chosen_sender, FileUse::Palette, || {
-                rfd::AsyncFileDialog::new()
-                    .add_filter("TOML", &["toml"])
-                    .pick_file()
-            });
-        }
     }
 
     fn sweep_controls(&mut self, ui: &mut egui::Ui) {
@@ -563,21 +563,23 @@ impl App {
         if let Some(i) = removed {
             self.config.output.remove(i);
         }
-        if ui.button("Add output").clicked() {
-            let formats =
-                ["png", "svg", "jpg", "gif"].map(|e| self.config.output[0].with_extension(e));
-            let unused = formats
-                .into_iter()
-                .find(|path| !self.config.output.contains(path));
-            self.config
-                .output
-                .push(unused.unwrap_or_else(|| "voronoi.png".into()));
-        }
-        ui.add_space(6.0);
-        self.save_controls(ui);
+        ui.horizontal(|ui| {
+            if ui.button("Add output").clicked() {
+                let formats =
+                    ["png", "svg", "jpg", "gif"].map(|e| self.config.output[0].with_extension(e));
+                let unused = formats
+                    .into_iter()
+                    .find(|path| !self.config.output.contains(path));
+                self.config
+                    .output
+                    .push(unused.unwrap_or_else(|| "voronoi.png".into()));
+            }
+            self.save_button(ui);
+        });
+        self.save_status(ui);
     }
 
-    fn save_controls(&mut self, ui: &mut egui::Ui) {
+    fn save_status(&mut self, ui: &mut egui::Ui) {
         if let Some(export) = self.export.clone() {
             let steps = export.steps.load(Ordering::Relaxed);
             let saved = export.files.load(Ordering::Relaxed);
@@ -590,7 +592,6 @@ impl App {
                         export.cancel.store(true, Ordering::Relaxed);
                     }
                     ui.ctx().request_repaint_after(Duration::from_millis(100));
-                    return;
                 }
                 Some(Ok(())) => {
                     ui.label(format!("Saved {saved} file(s)."));
@@ -603,6 +604,11 @@ impl App {
                 }
             }
         }
+    }
+
+    fn save_button(&mut self, ui: &mut egui::Ui) {
+        let running = |export: &Arc<Export>| export.result.lock().unwrap().is_none();
+        let idle = !self.export.as_ref().is_some_and(running);
         // The command's text can be invalid while `config` is still fine, and
         // `config` may have become invalid during this very frame.
         let valid = self.command_error.is_none() && self.config.validate().is_ok();
@@ -614,7 +620,10 @@ impl App {
         };
         let folder = std::env::current_dir().unwrap_or_default();
         let button = ui
-            .add_enabled(valid, egui::Button::new(RichText::new(label).strong()))
+            .add_enabled(
+                valid && idle,
+                egui::Button::new(RichText::new(label).strong()),
+            )
             .on_hover_text(format!("Relative paths are saved in {}", folder.display()));
         if button.clicked() {
             let has_gif = self.config.gifs().next().is_some();
@@ -1174,7 +1183,7 @@ mod tests {
         wait_for_preview(&mut harness);
         type_command(
             &mut harness,
-            "voronoi --density 300 --wrap torus --seed 77 --sweep density=50:200:50 -o a.png -o a.svg",
+            "voronoi --density 150 --wrap torus --seed 7 --evenness 1.5 --palette-name coral-reef --border-width 6 --border-color '#22303c' --corner-radius 10 --sweep evenness=0:4:0.1 --frame-time 0.05 -o morph.gif -o still.png",
         );
         wait_for_preview(&mut harness);
         harness.ctx.set_theme(egui::Theme::Light);
