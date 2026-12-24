@@ -1,7 +1,9 @@
 //! The graphical interface. `App::config` is the single source of truth: the
 //! controls and the command pane both edit it and follow it.
 
-use crate::config::{Color, ColorBy, Config, MAX_BORDER, MAX_SIDE, PALETTES, Param, Sweep, Wrap};
+use crate::config::{
+    Color, ColorBy, Config, MAX_BORDER, MAX_EVENNESS, MAX_SIDE, PALETTES, Param, Sweep, Wrap,
+};
 use crate::render::{self, Image, Raster};
 use eframe::egui::{self, Color32, RichText};
 use std::path::{Path, PathBuf};
@@ -245,6 +247,13 @@ impl App {
                 });
                 ui.end_row();
 
+                let label = ui
+                    .label("Evenness")
+                    .on_hover_text("0 is random, 10 is close to a honeycomb");
+                ui.add(egui::Slider::new(&mut config.evenness, 0.0..=MAX_EVENNESS).max_decimals(2))
+                    .labelled_by(label.id);
+                ui.end_row();
+
                 let label = ui.label("Border width");
                 ui.add(
                     egui::DragValue::new(&mut config.border_width)
@@ -398,7 +407,7 @@ impl App {
                 }
                 let sweep = self.config.sweep.iter_mut().find(|s| s.param == param);
                 if let Some(Sweep { min, max, step, .. }) = sweep {
-                    let decimals = if param == Param::Density { 6 } else { 0 };
+                    let decimals = if param.is_whole() { 0 } else { 6 };
                     for value in [min, max, step] {
                         let speed = (*value * 0.01).max(0.1);
                         ui.add(
@@ -584,6 +593,7 @@ impl App {
                 Param::Width => image.width.to_string(),
                 Param::Height => image.height.to_string(),
                 Param::Seed => image.seed.to_string(),
+                Param::Evenness => image.evenness.to_string(),
             };
             let values: Vec<String> = self
                 .config
@@ -713,6 +723,7 @@ fn default_sweep(config: &Config, param: Param) -> Sweep {
         Param::Density => (50.0, 200.0, 50.0),
         Param::Width | Param::Height => (400.0, 1200.0, 400.0),
         Param::Seed => (1.0, 10.0, 1.0),
+        Param::Evenness => (0.0, 10.0, 1.0),
     };
     // Start a seed sweep from the current seed when it is small enough.
     let offset = match param {

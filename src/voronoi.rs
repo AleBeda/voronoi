@@ -38,21 +38,43 @@ pub struct Piece {
 pub fn generate(config: &Config, color_count: usize) -> Diagram {
     let size = [f64::from(config.width), f64::from(config.height)];
     let count = config.point_count();
-    let sites = sites(config);
+    let random_sites = random_sites(config);
+    let sites = relax(random_sites.clone(), size, config.wrap, config.evenness);
 
     // Extend past the canvas so that borders just outside still show their
     // inner half. Wrapped copies only reach half a canvas away.
     let margin = size.map(|side| (config.border_width / 2.0 + 1.0).min(side / 2.0));
-    let tiling = Tiling::new(&sites, size, config.wrap, margin);
-    let mut pieces: Vec<Piece> = (0..tiling.points.len())
-        .into_par_iter()
-        .filter_map(|i| tiling.piece(i))
-        .collect();
+    let visible_pieces = |sites: &[Point]| -> Vec<Piece> {
+        let tiling = Tiling::new(sites, size, config.wrap, margin);
+        (0..tiling.points.len())
+            .into_par_iter()
+            .filter_map(|i| tiling.piece(i))
+            .collect()
+    };
+    let mut pieces = visible_pieces(&sites);
     // Draw in the same order on both sides of a seam.
     pieces.sort_by_key(|piece| piece.cell);
 
     let colors = match config.color_by {
-        ColorBy::Random => random_colors(&pieces, count, color_count, config.seed),
+        ColorBy::Random => {
+            // Start from the colors without relaxation, so that cells keep them
+            // as evenness changes, except where that makes neighbors equal.
+            let mut colors = if config.evenness > 0.0 {
+                let pieces = visible_pieces(&random_sites);
+                random_colors(&adjacency(&pieces, count), color_count, config.seed)
+            } else {
+                random_colors(&adjacency(&pieces, count), color_count, config.seed)
+            };
+            if config.evenness > 0.0 {
+                separate_colors(
+                    &adjacency(&pieces, count),
+                    &mut colors,
+                    color_count,
+                    config.seed,
+                );
+            }
+            colors.into_iter().map(|color| color as f64).collect()
+        }
         ColorBy::LeftRight => {
             let positions = sites.iter().map(|p| p.x / size[0]);
             gradient(positions, color_count, config.wrap.x())
@@ -78,7 +100,7 @@ pub fn generate(config: &Config, color_count: usize) -> Diagram {
 }
 
 /// The random points that the cells belong to.
-fn sites(config: &Config) -> Vec<Point> {
+fn random_sites(config: &Config) -> Vec<Point> {
     let mut rng = ChaCha8Rng::seed_from_u64(config.seed);
     (0..config.point_count())
         .map(|_| Point {
@@ -88,6 +110,55 @@ fn sites(config: &Config) -> Vec<Point> {
         .collect()
 }
 
+/// Even out the cells by repeatedly moving each point to the center of its cell
+/// (Lloyd's algorithm). The last move can be partial, so the result changes
+/// smoothly with `evenness`.
+fn relax(mut sites: Vec<Point>, size: [f64; 2], wrap: Wrap, evenness: f64) -> Vec<Point> {
+    // The effect of each move shrinks, so higher settings need many more.
+    let mut moves = evenness * evenness / 2.0;
+    while moves > 0.0 {
+        let cells = whole_cells(&sites, size, wrap, 0.0);
+        let part = moves.min(1.0);
+        sites.par_iter_mut().zip(cells).for_each(|(site, polygon)| {
+            let Some(center) = center(&polygon) else {
+                return;
+            };
+            site.x += (center.x - site.x) * part;
+            site.y += (center.y - site.y) * part;
+            if wrap.x() {
+                site.x = site.x.rem_euclid(size[0]);
+            }
+            if wrap.y() {
+                site.y = site.y.rem_euclid(size[1]);
+            }
+        });
+        moves -= 1.0;
+    }
+    sites
+}
+
+/// The center of mass, or `None` if the polygon has no area.
+fn center(polygon: &[Point]) -> Option<Point> {
+    let area = area(polygon);
+    if area <= 0.0 {
+        return None;
+    }
+    // Relative to a corner, which avoids losing precision to large coordinates.
+    let origin = polygon.first()?;
+    let (mut x, mut y) = (0.0, 0.0);
+    for (a, b) in polygon.iter().zip(polygon.iter().cycle().skip(1)) {
+        let (ax, ay) = (a.x - origin.x, a.y - origin.y);
+        let (bx, by) = (b.x - origin.x, b.y - origin.y);
+        let cross = ax * by - bx * ay;
+        x += (ax + bx) * cross;
+        y += (ay + by) * cross;
+    }
+    Some(Point {
+        x: origin.x + x / (6.0 * area),
+        y: origin.y + y / (6.0 * area),
+    })
+}
+
 /// Spread positions from 0 to 1 over the palette. A cyclic gradient returns to
 /// the first color at the end, so that it continues across a seam.
 fn gradient(positions: impl Iterator<Item = f64>, color_count: usize, cyclic: bool) -> Vec<f64> {
@@ -95,8 +166,8 @@ fn gradient(positions: impl Iterator<Item = f64>, color_count: usize, cyclic: bo
     positions.map(|p| p * steps as f64).collect()
 }
 
-/// Random colors that differ between neighbors where possible.
-fn random_colors(pieces: &[Piece], count: usize, color_count: usize, seed: u64) -> Vec<f64> {
+/// The visible neighbors of each cell.
+fn adjacency(pieces: &[Piece], count: usize) -> Vec<Vec<usize>> {
     let mut adjacency = vec![Vec::new(); count];
     for piece in pieces {
         for &other in &piece.neighbors {
@@ -108,11 +179,54 @@ fn random_colors(pieces: &[Piece], count: usize, color_count: usize, seed: u64) 
         list.sort_unstable();
         list.dedup();
     });
+    adjacency
+}
+
+/// Random colors that differ between neighbors where possible.
+fn random_colors(adjacency: &[Vec<usize>], color_count: usize, seed: u64) -> Vec<usize> {
     // A separate stream keeps the points independent of the coloring.
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     rng.set_stream(1);
-    let colors = assign_colors(&adjacency, color_count, &mut rng);
-    colors.into_iter().map(|color| color as f64).collect()
+    assign_colors(adjacency, color_count, &mut rng)
+}
+
+/// Change as few colors as possible to make neighbors differ.
+fn separate_colors(adjacency: &[Vec<usize>], colors: &mut [usize], color_count: usize, seed: u64) {
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    rng.set_stream(2);
+    for cell in 0..colors.len() {
+        // Each cell has its own preference, independent of what others do, so
+        // that similar diagrams get similar colors.
+        let preferred = (unit(&mut rng) * color_count as f64) as usize;
+        if adjacency[cell]
+            .iter()
+            .any(|&n| n < cell && colors[n] == colors[cell])
+        {
+            let order = || (0..color_count).map(|i| (preferred + i) % color_count);
+            let is_free = |cell: usize, color: usize, colors: &[usize]| {
+                adjacency[cell].iter().all(|&n| colors[n] != color)
+            };
+            if let Some(color) = order().find(|&color| is_free(cell, color, colors)) {
+                colors[cell] = color;
+                continue;
+            }
+            // Take the color of a neighbor that can switch to another one.
+            let trade = order().find_map(|color| {
+                let mut users = adjacency[cell].iter().filter(|&&n| colors[n] == color);
+                let (Some(&user), None) = (users.next(), users.next()) else {
+                    return None;
+                };
+                let other = order().find(|&c| c != color && is_free(user, c, colors))?;
+                Some((color, user, other))
+            });
+            if let Some((color, user, other)) = trade {
+                colors[user] = other;
+                colors[cell] = color;
+            }
+        }
+    }
+    // Rarely needed, because it can change many more cells.
+    repair_colors(adjacency, colors, color_count, &mut rng);
 }
 
 /// The complete polygon of each cell, even where it crosses a wrapped edge.
@@ -384,9 +498,19 @@ fn assign_colors(adjacency: &[Vec<usize>], color_count: usize, rng: &mut ChaCha8
             }
         }
     }
+    repair_colors(adjacency, &mut colors, color_count, rng);
+    colors
+}
 
-    // Repair the few remaining clashes: recoloring a cell either resolves its
-    // clash or moves it to a neighbor, where resolving it may be possible.
+/// Repair the few remaining clashes: recoloring a cell either resolves its clash
+/// or moves it to a neighbor, where resolving it may be possible.
+fn repair_colors(
+    adjacency: &[Vec<usize>],
+    colors: &mut [usize],
+    color_count: usize,
+    rng: &mut ChaCha8Rng,
+) {
+    let mut uses = vec![0; color_count];
     let clashes = |cell: usize, colors: &[usize]| -> Vec<usize> {
         adjacency[cell]
             .iter()
@@ -395,22 +519,21 @@ fn assign_colors(adjacency: &[Vec<usize>], color_count: usize, rng: &mut ChaCha8
             .collect()
     };
     let mut todo: Vec<usize> = (0..colors.len())
-        .filter(|&cell| !clashes(cell, &colors).is_empty())
+        .filter(|&cell| !clashes(cell, colors).is_empty())
         .collect();
     for _ in 0..MAX_REPAIRS {
         let Some(cell) = todo.pop() else { break };
-        if !clashes(cell, &colors).is_empty() {
+        if !clashes(cell, colors).is_empty() {
             // Shuffle the surroundings, or the same clash could move in circles.
             let neighbor = adjacency[cell][(unit(rng) * adjacency[cell].len() as f64) as usize];
             let to = (unit(rng) * color_count as f64) as usize;
             if to != colors[neighbor] {
-                swap_colors(vec![neighbor], &[], to, adjacency, &mut colors);
+                swap_colors(vec![neighbor], &[], to, adjacency, colors);
             }
-            choose_color(cell, adjacency, &mut colors, &mut uses, rng);
-            todo.extend(clashes(cell, &colors));
+            choose_color(cell, adjacency, colors, &mut uses, rng);
+            todo.extend(clashes(cell, colors));
         }
     }
-    colors
 }
 
 /// Set the color of one cell, given the colors around it.
@@ -607,7 +730,7 @@ mod tests {
             for points in [1, 2, 3, 10, 40, 1000] {
                 for seed in 0..10 {
                     let config = config(points, wrap, seed);
-                    let cells = whole_cells(&sites(&config), [400.0, 300.0], wrap, 0.0);
+                    let cells = whole_cells(&random_sites(&config), [400.0, 300.0], wrap, 0.0);
                     assert_eq!(cells.len(), points);
                     let total: f64 = cells.iter().map(|polygon| area(polygon)).sum();
                     assert!(
@@ -625,7 +748,7 @@ mod tests {
             color_by,
             ..config(300, wrap, 4)
         };
-        let sites = sites(&with(ColorBy::Random, Wrap::None));
+        let sites = random_sites(&with(ColorBy::Random, Wrap::None));
         let flat = generate(&with(ColorBy::LeftRight, Wrap::None), 5).colors;
         let round = generate(&with(ColorBy::LeftRight, Wrap::Torus), 5).colors;
         for (cell, site) in sites.iter().enumerate() {
@@ -660,6 +783,44 @@ mod tests {
                 },
                 1,
             );
+        }
+    }
+
+    #[test]
+    fn evenness_equalizes_cells() {
+        for wrap in WRAPS {
+            // The spread of cell areas, relative to their average.
+            let spread = |evenness| {
+                let config = config(400, wrap, 2);
+                let sites = relax(random_sites(&config), [400.0, 300.0], wrap, evenness);
+                assert!(sites.iter().all(|p| (0.0..=400.0).contains(&p.x)));
+                assert!(sites.iter().all(|p| (0.0..=300.0).contains(&p.y)));
+                let cells = whole_cells(&sites, [400.0, 300.0], wrap, 0.0);
+                let squares = cells.iter().map(|c| (area(c) / 300.0 - 1.0).powi(2));
+                (squares.sum::<f64>() / 400.0).sqrt()
+            };
+            let spreads = [0.0, 1.0, 3.0, 10.0].map(spread);
+            assert!(spreads.is_sorted_by(|a, b| a > b), "{wrap:?} {spreads:?}");
+            assert!(spreads[3] < 0.1, "{wrap:?} {spreads:?}");
+        }
+    }
+
+    #[test]
+    fn colors_stay_stable_as_evenness_changes() {
+        for wrap in WRAPS {
+            let colors = |evenness| {
+                let config = Config {
+                    evenness,
+                    ..config(1000, wrap, 3)
+                };
+                let diagram = generate(&config, 6);
+                assert_eq!(conflicts(&diagram), 0);
+                diagram.colors
+            };
+            let changed = |a: &[f64], b: &[f64]| a.iter().zip(b).filter(|(a, b)| a != b).count();
+            let steps: Vec<Vec<f64>> = (0..=15).map(|i| colors(f64::from(i) / 5.0)).collect();
+            let changes: Vec<usize> = steps.windows(2).map(|w| changed(&w[0], &w[1])).collect();
+            assert!(changes.iter().all(|&n| n < 50), "{wrap:?} {changes:?}");
         }
     }
 

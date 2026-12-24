@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 pub const MAX_SIDE: u32 = 16_384;
+pub const MAX_EVENNESS: f64 = 10.0;
 pub const MAX_BORDER: f64 = 1_000.0;
 const MAX_POINTS: f64 = 5_000_000.0;
 /// Largest integer range that `f64` represents exactly.
@@ -67,6 +68,10 @@ pub struct Config {
     #[arg(long, default_value_t = 1)]
     pub seed: u64,
 
+    /// How evenly to space the cells, from 0 (random) to 10 (honeycomb-like)
+    #[arg(long, default_value_t = 0.0)]
+    pub evenness: f64,
+
     /// Comma-separated cell colors, e.g. "#264653,#2a9d8f"
     #[arg(
         long,
@@ -101,7 +106,7 @@ pub struct Config {
     #[arg(long, value_name = "COLOR", default_value = "#1d1d1d")]
     pub border_color: Color,
 
-    /// Sweep density, width, height or seed; repeat to combine several sweeps
+    /// Sweep density, width, height, seed or evenness; repeat to combine several sweeps
     #[arg(long, value_name = "NAME=MIN:MAX:STEP")]
     pub sweep: Vec<Sweep>,
 
@@ -185,10 +190,22 @@ pub enum Param {
     Width,
     Height,
     Seed,
+    Evenness,
 }
 
 impl Param {
-    pub const ALL: [Param; 4] = [Param::Density, Param::Width, Param::Height, Param::Seed];
+    pub const ALL: [Param; 5] = [
+        Param::Density,
+        Param::Width,
+        Param::Height,
+        Param::Seed,
+        Param::Evenness,
+    ];
+
+    /// Whether only whole numbers make sense.
+    pub fn is_whole(self) -> bool {
+        matches!(self, Param::Width | Param::Height | Param::Seed)
+    }
 
     pub fn name(self) -> &'static str {
         match self {
@@ -196,6 +213,7 @@ impl Param {
             Param::Width => "width",
             Param::Height => "height",
             Param::Seed => "seed",
+            Param::Evenness => "evenness",
         }
     }
 }
@@ -216,10 +234,10 @@ impl Sweep {
 
     pub fn value(&self, index: u64) -> f64 {
         let value = self.min + index as f64 * self.step;
-        if self.param == Param::Density {
-            (value * 1e6).round() / 1e6
-        } else {
+        if self.param.is_whole() {
             value
+        } else {
+            (value * 1e6).round() / 1e6
         }
     }
 
@@ -232,9 +250,9 @@ impl Sweep {
         if min > max {
             return Err(format!("sweep {name}: min must not exceed max"));
         }
-        if self.param == Param::Density {
+        if !self.param.is_whole() {
             if step < 1e-6 {
-                return Err("sweep density: step must be at least 0.000001".into());
+                return Err(format!("sweep {name}: step must be at least 0.000001"));
             }
         } else {
             if [min, max, step].iter().any(|v| v.fract() != 0.0) {
@@ -260,7 +278,7 @@ impl FromStr for Sweep {
         let param = Param::ALL
             .into_iter()
             .find(|p| p.name() == name)
-            .ok_or("can only sweep density, width, height or seed")?;
+            .ok_or("can only sweep density, width, height, seed or evenness")?;
         let values: Vec<f64> = range
             .split(':')
             .map(|v| v.parse().map_err(|_| error()))
@@ -334,6 +352,10 @@ impl Config {
             "--seed".into(),
             self.seed.to_string(),
         ];
+        // Later additions only appear when used, to keep the command short.
+        if self.evenness != 0.0 {
+            args.extend(["--evenness".into(), self.evenness.to_string()]);
+        }
         if let Some(name) = &self.palette_name {
             args.extend(["--palette-name".into(), name.clone()]);
         } else if let Some(file) = &self.palette_file {
@@ -342,7 +364,6 @@ impl Config {
             let colors: Vec<String> = self.palette.iter().map(Color::to_string).collect();
             args.extend(["--palette".into(), colors.join(",")]);
         }
-        // Later additions only appear when used, to keep the command short.
         if self.color_by != ColorBy::Random {
             let name = self.color_by.to_possible_value().unwrap();
             args.extend(["--color-by".into(), name.get_name().into()]);
@@ -426,6 +447,10 @@ impl Config {
                 "too many points (over {MAX_POINTS}); lower density or size"
             ));
         }
+        let evenness = range(Param::Evenness, self.evenness);
+        if !(evenness.0 >= 0.0 && evenness.1 <= MAX_EVENNESS) {
+            return Err(format!("evenness must be between 0 and {MAX_EVENNESS}"));
+        }
         if !(0.0..=MAX_BORDER).contains(&self.border_width) {
             return Err(format!("border width must be between 0 and {MAX_BORDER}"));
         }
@@ -474,6 +499,7 @@ impl Config {
                 Param::Width => config.width = value as u32,
                 Param::Height => config.height = value as u32,
                 Param::Seed => config.seed = value as u64,
+                Param::Evenness => config.evenness = value,
             }
             suffix = format!("_{}-{value}{suffix}", sweep.param.name());
         }
@@ -514,6 +540,7 @@ mod tests {
             height: 333,
             wrap: Wrap::Torus,
             seed: u64::MAX,
+            evenness: 2.5,
             palette: vec![Color([1, 2, 3]), Color([255, 0, 170])],
             palette_name: None,
             palette_file: None,
@@ -566,6 +593,9 @@ mod tests {
             "--palette-name coral-reef --palette '#fff'",
             "--palette-name coral-reef --palette-file a.toml",
             "--color-by nonsense",
+            "--evenness 11",
+            "--evenness nan",
+            "--sweep evenness=5:11:1",
             "--sweep seed=1:4",
             "--sweep seed=1:4:0",
             "--sweep seed=1:4:0.5",
