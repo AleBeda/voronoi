@@ -3816,9 +3816,11 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "delaunator",
+ "dispatch2",
  "eframe",
  "egui_kittest",
  "image",
+ "pollster",
  "rand_chacha",
  "rayon",
  "resvg",

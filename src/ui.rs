@@ -50,6 +50,18 @@ struct App {
     last_advance: Instant,
 
     export: Option<Arc<Export>>,
+
+    /// Files chosen in dialogs, which stay open across many frames.
+    chosen_sender: Sender<(FileUse, PathBuf)>,
+    chosen: Receiver<(FileUse, PathBuf)>,
+}
+
+/// What a file dialog was opened for.
+#[derive(Clone, Copy)]
+enum FileUse {
+    Palette,
+    /// The output with this index.
+    Output(usize),
 }
 
 /// Progress of a "Save" running in the background.
@@ -64,6 +76,7 @@ impl App {
     fn new(ctx: &egui::Context) -> App {
         let (requests, incoming) = channel();
         let (outgoing, previews) = channel();
+        let (chosen_sender, chosen) = channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || draw_previews(&incoming, &outgoing, &ctx));
         let config = Config::default();
@@ -83,6 +96,8 @@ impl App {
             seconds_per_image: 0.5,
             last_advance: Instant::now(),
             export: None,
+            chosen_sender,
+            chosen,
         }
     }
 
@@ -130,8 +145,26 @@ impl App {
         };
     }
 
+    fn use_file(&mut self, file_use: FileUse, path: PathBuf) {
+        match file_use {
+            FileUse::Palette => {
+                self.config.palette_file = Some(path);
+                self.config.palette = Config::default().palette;
+                self.load_palette_file();
+            }
+            FileUse::Output(i) => {
+                if let Some(output) = self.config.output.get_mut(i) {
+                    *output = path;
+                }
+            }
+        }
+    }
+
     fn controls(&mut self, ui: &mut egui::Ui) {
         let before = self.config.clone();
+        while let Ok((file_use, path)) = self.chosen.try_recv() {
+            self.use_file(file_use, path);
+        }
         ui.add_space(6.0);
         egui::Grid::new("parameters")
             .num_columns(2)
@@ -272,14 +305,12 @@ impl App {
                 }
             });
         }
-        if ui.button("Load TOML file…").clicked()
-            && let Some(path) = rfd::FileDialog::new()
-                .add_filter("TOML", &["toml"])
-                .pick_file()
-        {
-            self.config.palette_file = Some(path);
-            self.config.palette = Config::default().palette;
-            self.load_palette_file();
+        if ui.button("Load TOML file…").clicked() {
+            open_dialog(ui.ctx(), &self.chosen_sender, FileUse::Palette, || {
+                rfd::AsyncFileDialog::new()
+                    .add_filter("TOML", &["toml"])
+                    .pick_file()
+            });
         }
     }
 
@@ -332,12 +363,12 @@ impl App {
                 if ui.add(edit).labelled_by(label.id).changed() {
                     *output = PathBuf::from(text);
                 }
-                if ui.button("…").on_hover_text("Choose file").clicked()
-                    && let Some(path) = rfd::FileDialog::new()
-                        .set_file_name(output.file_name().unwrap_or_default().to_string_lossy())
-                        .save_file()
-                {
-                    *output = path;
+                if ui.button("…").on_hover_text("Choose file").clicked() {
+                    let name = output.file_name().unwrap_or_default().to_string_lossy();
+                    let name = name.into_owned();
+                    open_dialog(ui.ctx(), &self.chosen_sender, FileUse::Output(i), || {
+                        rfd::AsyncFileDialog::new().set_file_name(name).save_file()
+                    });
                 }
                 if several && ui.button("Remove").clicked() {
                     removed = Some(i);
@@ -525,6 +556,30 @@ impl eframe::App for App {
     }
 }
 
+/// Show a file dialog without blocking, and send the chosen path when it closes.
+///
+/// The window library aborts if a dialog processes events while the UI is being
+/// drawn, so the dialog must only open once the current event is finished.
+fn open_dialog<F>(
+    ctx: &egui::Context,
+    chosen: &Sender<(FileUse, PathBuf)>,
+    file_use: FileUse,
+    show: impl FnOnce() -> F + Send + 'static,
+) where
+    F: Future<Output = Option<rfd::FileHandle>> + Send + 'static,
+{
+    let (ctx, chosen) = (ctx.clone(), chosen.clone());
+    dispatch2::DispatchQueue::main().exec_async(move || {
+        let dialog = show();
+        std::thread::spawn(move || {
+            if let Some(file) = pollster::block_on(dialog) {
+                let _ = chosen.send((file_use, file.path().to_path_buf()));
+                ctx.request_repaint();
+            }
+        });
+    });
+}
+
 /// Draw the most recent request, skipping any that are already outdated.
 fn draw_previews(
     requests: &Receiver<Config>,
@@ -650,6 +705,29 @@ mod tests {
         type_command(&mut harness, "voronoi --seed 5 --wrap doughnut");
         assert!(harness.state().command_error.is_some());
         assert_eq!(harness.state().config.seed, 77);
+    }
+
+    #[test]
+    fn chosen_files_update_the_command() {
+        let mut harness = harness();
+        harness.run_steps(2);
+        let sender = harness.state().chosen_sender.clone();
+        sender
+            .send((FileUse::Output(0), "/x/new.svg".into()))
+            .unwrap();
+        // The output may have been removed while the dialog was open.
+        sender
+            .send((FileUse::Output(5), "/x/gone.svg".into()))
+            .unwrap();
+        sender.send((FileUse::Palette, "/x/p.toml".into())).unwrap();
+        harness.run_steps(2);
+        let app = harness.state();
+        assert_eq!(app.config.output, [Path::new("/x/new.svg")]);
+        assert_eq!(
+            app.config.palette_file.as_deref(),
+            Some(Path::new("/x/p.toml"))
+        );
+        assert_eq!(app.command, app.config.to_command());
     }
 
     #[test]

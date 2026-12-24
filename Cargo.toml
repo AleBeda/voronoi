@@ -9,8 +9,10 @@ repository = "https://github.com/AleBeda/voronoi"
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
 delaunator = "1.1.0"
+dispatch2 = "0.3.1"
 eframe = "0.38.1"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+pollster = "1.0.3"
 rand_chacha = "0.10.1"
 rayon = "1.12.0"
 resvg = { version = "0.51.0", default-features = false }
