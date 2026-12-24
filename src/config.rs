@@ -8,6 +8,7 @@ use std::str::FromStr;
 
 pub const MAX_SIDE: u32 = 16_384;
 pub const MAX_EVENNESS: f64 = 10.0;
+/// Limits both the border width and the corner radius.
 pub const MAX_BORDER: f64 = 1_000.0;
 const MAX_POINTS: f64 = 5_000_000.0;
 /// Largest integer range that `f64` represents exactly.
@@ -101,6 +102,10 @@ pub struct Config {
     /// Border width in pixels; 0 draws no borders
     #[arg(long, default_value_t = 2.0)]
     pub border_width: f64,
+
+    /// Corner radius in pixels, for a pebble look; the border fills the gaps
+    #[arg(long, default_value_t = 0.0)]
+    pub corner_radius: f64,
 
     /// Border color
     #[arg(long, value_name = "COLOR", default_value = "#1d1d1d")]
@@ -370,6 +375,9 @@ impl Config {
         }
         args.extend(["--border-width".into(), self.border_width.to_string()]);
         args.extend(["--border-color".into(), self.border_color.to_string()]);
+        if self.corner_radius != 0.0 {
+            args.extend(["--corner-radius".into(), self.corner_radius.to_string()]);
+        }
         for sweep in &self.sweep {
             args.extend(["--sweep".into(), sweep.to_string()]);
         }
@@ -453,6 +461,9 @@ impl Config {
         }
         if !(0.0..=MAX_BORDER).contains(&self.border_width) {
             return Err(format!("border width must be between 0 and {MAX_BORDER}"));
+        }
+        if !(0.0..=MAX_BORDER).contains(&self.corner_radius) {
+            return Err(format!("corner radius must be between 0 and {MAX_BORDER}"));
         }
         for output in &self.output {
             Format::of(output)?;
@@ -546,6 +557,7 @@ mod tests {
             palette_file: None,
             color_by: ColorBy::Size,
             border_width: 0.75,
+            corner_radius: 4.5,
             border_color: Color([9, 8, 7]),
             sweep: vec![
                 "density=1:2:0.1".parse().unwrap(),
@@ -586,6 +598,7 @@ mod tests {
             "--width 99999",
             "--density 1000000 --width 9999 --height 9999",
             "--border-width -1",
+            "--corner-radius -1",
             "--palette '#12'",
             "--palette '#+12345'",
             "--palette '#fff' --palette-file a.toml",

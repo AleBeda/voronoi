@@ -265,6 +265,19 @@ impl App {
                 .labelled_by(label.id);
                 ui.end_row();
 
+                let label = ui
+                    .label("Corner radius")
+                    .on_hover_text("Rounds the cells; the border fills the space between them");
+                ui.add(
+                    egui::DragValue::new(&mut config.corner_radius)
+                        .range(0.0..=MAX_BORDER)
+                        .speed(0.1)
+                        .max_decimals(2)
+                        .suffix(" px"),
+                )
+                .labelled_by(label.id);
+                ui.end_row();
+
                 ui.label("Border color");
                 ui.color_edit_button_srgb(&mut config.border_color.0);
                 ui.end_row();

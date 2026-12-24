@@ -21,9 +21,19 @@ const MAX_SWAP_AREA: usize = 2000;
 pub struct Diagram {
     /// Visible cell parts. A cell that wraps around has a piece on each side.
     pub pieces: Vec<Piece>,
+    /// The same cells with rounded corners, if there is a corner radius.
+    pub pebbles: Vec<Pebble>,
     /// Color of each cell as a position in the palette. Fractions lie between a
     /// color and the next, where the first color follows the last.
     pub colors: Vec<f64>,
+}
+
+/// The visible part of a rounded cell: a polygon with an outline of the cell's
+/// color, whose round joins make the corners.
+pub struct Pebble {
+    pub cell: usize,
+    pub polygon: Vec<Point>,
+    pub radius: f64,
 }
 
 pub struct Piece {
@@ -96,7 +106,16 @@ pub fn generate(config: &Config, color_count: usize) -> Diagram {
             gradient(ranks.into_iter(), color_count, false)
         }
     };
-    Diagram { pieces, colors }
+    let pebbles = if config.corner_radius > 0.0 {
+        pebbles(&sites, size, config)
+    } else {
+        Vec::new()
+    };
+    Diagram {
+        pieces,
+        pebbles,
+        colors,
+    }
 }
 
 /// The random points that the cells belong to.
@@ -247,6 +266,91 @@ fn whole_cells(sites: &[Point], size: [f64; 2], wrap: Wrap, outside: f64) -> Vec
         .into_par_iter()
         .map(|i| tiling.piece(i).map_or(Vec::new(), |piece| piece.polygon))
         .collect()
+}
+
+/// Round all cells, leaving room for the border between them.
+fn pebbles(sites: &[Point], size: [f64; 2], config: &Config) -> Vec<Pebble> {
+    // Round whole cells, not just their visible parts, so that both sides of a
+    // seam match. At other edges, cells end where their corners are hidden, but
+    // no further out than about half a cell, or large radii would leave holes.
+    let half_cell = (size[0] * size[1] / sites.len() as f64).sqrt() / 2.0;
+    let outside = config.border_width / 2.0 + config.corner_radius.min(half_cell);
+    let cells = whole_cells(sites, size, config.wrap, outside);
+    let shifts = shifts(size, config.wrap);
+    let round = |(cell, polygon): (usize, &Vec<Point>)| {
+        let (polygon, radius) =
+            round_corners(polygon, config.border_width / 2.0, config.corner_radius)?;
+        let copies = shifts.iter().map(|[dx, dy]| -> Vec<Point> {
+            let shifted = polygon.iter().map(|p| Point {
+                x: p.x + dx,
+                y: p.y + dy,
+            });
+            shifted.collect()
+        });
+        let visible = copies.filter(|polygon| {
+            let inside = |values: &mut dyn Iterator<Item = f64>, side: f64| {
+                let (min, max) = values.fold((f64::MAX, f64::MIN), |(min, max), v| {
+                    (min.min(v), max.max(v))
+                });
+                max + radius >= 0.0 && min - radius <= side
+            };
+            inside(&mut polygon.iter().map(|p| p.x), size[0])
+                && inside(&mut polygon.iter().map(|p| p.y), size[1])
+        });
+        let pebbles: Vec<Pebble> = visible
+            .map(|polygon| Pebble {
+                cell,
+                polygon,
+                radius,
+            })
+            .collect();
+        Some(pebbles)
+    };
+    let pebbles: Vec<_> = cells.par_iter().enumerate().filter_map(round).collect();
+    pebbles.into_iter().flatten().collect()
+}
+
+/// Shrink a cell by `gap` and round its corners. Returns the polygon that gives
+/// this shape once it is outlined with the returned radius, or `None` if
+/// nothing is left. Cells too small for the radius get a smaller one.
+fn round_corners(cell: &[Point], gap: f64, radius: f64) -> Option<(Vec<Point>, f64)> {
+    let fits = |radius: f64| {
+        let polygon = shrink(cell, gap + radius);
+        (area(&polygon) > 1e-9).then_some((polygon, radius))
+    };
+    fits(radius).or_else(|| {
+        let (mut low, mut high) = (0.0, radius);
+        for _ in 0..30 {
+            let middle = (low + high) / 2.0;
+            if fits(middle).is_some() {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        // Stay clear of the limit, where the polygon collapses to a point.
+        fits(low * 0.98)
+    })
+}
+
+/// Move all edges of a convex polygon inwards.
+fn shrink(polygon: &[Point], distance: f64) -> Vec<Point> {
+    let mut result: Vec<(Point, usize)> =
+        polygon.iter().map(|p| (p.clone(), NO_NEIGHBOR)).collect();
+    for (a, b) in polygon.iter().zip(polygon.iter().cycle().skip(1)) {
+        let length = (b.x - a.x).hypot(b.y - a.y);
+        if length > 0.0 {
+            // Clip at the shifted edge, halfway between these two points.
+            let (nx, ny) = (-(b.y - a.y) / length, (b.x - a.x) / length);
+            let at = |d: f64| Point {
+                x: a.x + nx * d,
+                y: a.y + ny * d,
+            };
+            let (inner, outer) = (at(distance + 1.0), at(distance - 1.0));
+            result = clip(&result, &inner, &outer, NO_NEIGHBOR);
+        }
+    }
+    result.into_iter().map(|(point, _)| point).collect()
 }
 
 fn area(polygon: &[Point]) -> f64 {
@@ -821,6 +925,45 @@ mod tests {
             let steps: Vec<Vec<f64>> = (0..=15).map(|i| colors(f64::from(i) / 5.0)).collect();
             let changes: Vec<usize> = steps.windows(2).map(|w| changed(&w[0], &w[1])).collect();
             assert!(changes.iter().all(|&n| n < 50), "{wrap:?} {changes:?}");
+        }
+    }
+
+    #[test]
+    fn rounds_corners() {
+        let square =
+            [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)].map(|(x, y)| Point { x, y });
+        // A 1 px gap and a 2 px radius leave a square of 10 - 2 * (1 + 2).
+        let (polygon, radius) = round_corners(&square, 1.0, 2.0).unwrap();
+        assert_eq!(radius, 2.0);
+        assert!((area(&polygon) - 16.0).abs() < 1e-9);
+        // The largest radius that fits is 4.
+        let (_, radius) = round_corners(&square, 1.0, 50.0).unwrap();
+        assert!((3.9..4.0).contains(&radius), "{radius}");
+        assert!(round_corners(&square, 5.0, 2.0).is_none());
+    }
+
+    #[test]
+    fn pebbles_match_across_seams() {
+        for points in [1, 2, 5, 200] {
+            let config = Config {
+                corner_radius: 8.0,
+                ..config(points, Wrap::Torus, 6)
+            };
+            let pebbles = generate(&config, 5).pebbles;
+            // Every pebble that crosses an edge needs a copy on the other side.
+            for pebble in &pebbles {
+                for (axis, side) in [(0, 400.0), (1, 300.0)] {
+                    let value = |p: &Point| if axis == 0 { p.x } else { p.y };
+                    let start = value(&pebble.polygon[0]);
+                    let crosses = pebble.polygon.iter().any(|p| value(p) < 0.0)
+                        && pebble.polygon.iter().any(|p| value(p) > 0.0);
+                    let copy = pebbles.iter().any(|other| {
+                        other.cell == pebble.cell
+                            && (value(&other.polygon[0]) - start - side).abs() < 1e-6
+                    });
+                    assert!(!crosses || copy, "{points} points, cell {}", pebble.cell);
+                }
+            }
         }
     }
 

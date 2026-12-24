@@ -1,7 +1,7 @@
 //! SVG output, and raster output drawn from that same SVG.
 
 use crate::config::{Color, ColorBy, Config, Format};
-use crate::voronoi;
+use crate::voronoi::{self, Pebble, Piece};
 use rayon::prelude::*;
 use resvg::{tiny_skia, usvg};
 use std::fmt::Write;
@@ -28,6 +28,8 @@ pub struct Image {
     width: u32,
     height: u32,
     background: Color,
+    /// Whether the background shows between rounded cells.
+    rounded: bool,
     border_width: f64,
     border_color: Color,
     cells: Vec<Fragment>,
@@ -51,18 +53,31 @@ impl Image {
             }
         }
         let diagram = voronoi::generate(config, palette.len());
-        let cells = diagram
-            .pieces
-            .par_iter()
-            .map(|piece| {
-                let color = blend(&palette, diagram.colors[piece.cell]);
-                let path = path(&piece.polygon);
+        let color = |cell: usize| blend(&palette, diagram.colors[cell]);
+        let rounded = config.corner_radius > 0.0;
+        let cells = if rounded {
+            let draw = |pebble: &Pebble| {
+                let (color, path) = (color(pebble.cell), path(&pebble.polygon));
+                let width = 2.0 * pebble.radius;
+                let text = format!(
+                    "<path fill=\"{color}\" stroke=\"{color}\" stroke-width=\"{width:.3}\" \
+                     stroke-linejoin=\"round\" d=\"{path}Z\"/>\n"
+                );
+                fragment(&pebble.polygon, width, text)
+            };
+            diagram.pebbles.par_iter().map(draw).collect()
+        } else {
+            let draw = |piece: &Piece| {
+                let (color, path) = (color(piece.cell), path(&piece.polygon));
                 // The thin outline hides antialiasing gaps between cells.
-                let text = format!("<path fill=\"{color}\" stroke=\"{color}\" stroke-width=\"1.1\" d=\"{path}Z\"/>\n");
+                let text = format!(
+                    "<path fill=\"{color}\" stroke=\"{color}\" stroke-width=\"1.1\" d=\"{path}Z\"/>\n"
+                );
                 fragment(&piece.polygon, 1.0, text)
-            })
-            .collect();
-        let borders = if config.border_width > 0.0 {
+            };
+            diagram.pieces.par_iter().map(draw).collect()
+        };
+        let borders = if config.border_width > 0.0 && !rounded {
             let lines = diagram
                 .pieces
                 .par_iter()
@@ -76,7 +91,12 @@ impl Image {
         Image {
             width: config.width,
             height: config.height,
-            background: palette[0],
+            background: if rounded {
+                config.border_color
+            } else {
+                palette[0]
+            },
+            rounded,
             border_width: config.border_width,
             border_color: config.border_color,
             cells,
@@ -96,6 +116,10 @@ impl Image {
             "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" \
              viewBox=\"0 0 {w} {h}\">\n"
         );
+        if self.rounded {
+            let color = self.background;
+            let _ = writeln!(svg, "<rect width=\"{w}\" height=\"{h}\" fill=\"{color}\"/>");
+        }
         for cell in self.cells.iter().filter(visible) {
             svg.push_str(&cell.text);
         }
@@ -304,9 +328,10 @@ mod tests {
 
     #[test]
     fn bands_match_a_full_render() {
-        for border_width in [0.0, 2.0, 40.0] {
+        for (border_width, corner_radius) in [(0.0, 0.0), (2.0, 0.0), (40.0, 0.0), (3.0, 9.0)] {
             let image = image(&Config {
                 border_width,
+                corner_radius,
                 ..config()
             });
             let bands = image.rasterize(u32::MAX).unwrap().rgb;
@@ -317,8 +342,13 @@ mod tests {
                 .map(|(a, b)| a.abs_diff(*b))
                 .max()
                 .unwrap();
-            // Antialiasing rounds a few edge pixels differently in each band.
-            assert!(difference <= 24, "border {border_width}: {difference}");
+            // Antialiasing rounds a few edge pixels differently in each band,
+            // more so for curves.
+            let allowed = if corner_radius > 0.0 { 64 } else { 24 };
+            assert!(
+                difference <= allowed,
+                "border {border_width}, radius {corner_radius}: {difference}"
+            );
         }
     }
 

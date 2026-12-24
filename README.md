@@ -36,6 +36,7 @@ voronoi --density 150 --width 1200 --height 800 --wrap torus --seed 42 \
 | `--palette-file` | TOML file with colors, instead of `--palette` | |
 | `--color-by` | `random`, `left-right`, `top-bottom` or `size` | `random` |
 | `--border-width`, `--border-color` | Cell borders; width 0 for none | 2, `#1d1d1d` |
+| `--corner-radius` | Rounds the cells; the border fills the gaps | 0 |
 | `--sweep` | Make many variations (see below) | |
 | `-o`, `--output` | `.svg`, `.png` or `.jpg` file; repeatable | `voronoi.png` |
 
