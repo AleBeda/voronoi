@@ -1,5 +1,6 @@
 //! Image parameters, shared by the CLI and the UI's command pane.
 
+use clap::builder::PossibleValuesParser;
 use clap::{Parser, ValueEnum};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -10,6 +11,35 @@ pub const MAX_BORDER: f64 = 1_000.0;
 const MAX_POINTS: f64 = 5_000_000.0;
 /// Largest integer range that `f64` represents exactly.
 const MAX_SWEEP_INT: f64 = 9_007_199_254_740_992.0;
+
+/// Built-in palettes: names and palette file contents.
+pub const PALETTES: [(&str, &str); 10] = [
+    (
+        "autumn-forest",
+        include_str!("../palettes/autumn-forest.toml"),
+    ),
+    ("coral-reef", include_str!("../palettes/coral-reef.toml")),
+    ("desert-dusk", include_str!("../palettes/desert-dusk.toml")),
+    (
+        "mediterranean",
+        include_str!("../palettes/mediterranean.toml"),
+    ),
+    ("moonlit-ink", include_str!("../palettes/moonlit-ink.toml")),
+    ("neon-arcade", include_str!("../palettes/neon-arcade.toml")),
+    (
+        "nordic-winter",
+        include_str!("../palettes/nordic-winter.toml"),
+    ),
+    (
+        "spring-meadow",
+        include_str!("../palettes/spring-meadow.toml"),
+    ),
+    (
+        "stained-glass",
+        include_str!("../palettes/stained-glass.toml"),
+    ),
+    ("terrazzo", include_str!("../palettes/terrazzo.toml")),
+];
 
 /// Generate deterministic Voronoi tessellation images.
 ///
@@ -45,6 +75,15 @@ pub struct Config {
         default_value = "#264653,#2a9d8f,#8ab17d,#e9c46a,#f4a261,#e76f51"
     )]
     pub palette: Vec<Color>,
+
+    /// Use the colors of a built-in palette
+    #[arg(
+        long,
+        value_name = "NAME",
+        value_parser = PossibleValuesParser::new(PALETTES.map(|(name, _)| name)),
+        conflicts_with_all = ["palette", "palette_file"]
+    )]
+    pub palette_name: Option<String>,
 
     /// Read cell colors from a TOML file containing: colors = ["#264653", ...]
     #[arg(long, value_name = "FILE", conflicts_with = "palette")]
@@ -279,7 +318,9 @@ impl Config {
             "--seed".into(),
             self.seed.to_string(),
         ];
-        if let Some(file) = &self.palette_file {
+        if let Some(name) = &self.palette_name {
+            args.extend(["--palette-name".into(), name.clone()]);
+        } else if let Some(file) = &self.palette_file {
             args.extend(["--palette-file".into(), file.to_string_lossy().into()]);
         } else {
             let colors: Vec<String> = self.palette.iter().map(Color::to_string).collect();
@@ -373,23 +414,18 @@ impl Config {
         Ok(())
     }
 
-    /// The cell colors, read from the palette file if there is one.
+    /// The cell colors, from whichever source is set.
     pub fn colors(&self) -> Result<Vec<Color>, String> {
+        if let Some(name) = &self.palette_name {
+            let palette = PALETTES.iter().find(|(known, _)| known == name);
+            return parse_palette(palette.ok_or("unknown palette")?.1);
+        }
         let Some(path) = &self.palette_file else {
             return Ok(self.palette.clone());
         };
-        #[derive(serde::Deserialize)]
-        struct PaletteFile {
-            colors: Vec<String>,
-        }
         let error = |e: &dyn fmt::Display| format!("palette file '{}': {e}", path.display());
         let text = std::fs::read_to_string(path).map_err(|e| error(&e))?;
-        let file: PaletteFile = toml::from_str(&text).map_err(|e| error(&e))?;
-        if file.colors.is_empty() {
-            return Err(error(&"no colors"));
-        }
-        let colors: Result<_, String> = file.colors.iter().map(|c| c.parse()).collect();
-        colors.map_err(|e| error(&e))
+        parse_palette(&text).map_err(|e| error(&e))
     }
 
     pub fn point_count(&self) -> usize {
@@ -432,6 +468,19 @@ impl Config {
     }
 }
 
+/// Parse the contents of a palette file.
+fn parse_palette(text: &str) -> Result<Vec<Color>, String> {
+    #[derive(serde::Deserialize)]
+    struct PaletteFile {
+        colors: Vec<String>,
+    }
+    let file: PaletteFile = toml::from_str(text).map_err(|e| e.to_string())?;
+    if file.colors.is_empty() {
+        return Err("no colors".into());
+    }
+    file.colors.iter().map(|color| color.parse()).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -445,6 +494,7 @@ mod tests {
             wrap: Wrap::Torus,
             seed: u64::MAX,
             palette: vec![Color([1, 2, 3]), Color([255, 0, 170])],
+            palette_name: None,
             palette_file: None,
             border_width: 0.75,
             border_color: Color([9, 8, 7]),
@@ -460,6 +510,12 @@ mod tests {
         );
         config.palette = Config::default().palette;
         config.palette_file = Some("my palette.toml".into());
+        assert_eq!(
+            Config::from_command(&config.to_command()),
+            Ok(config.clone())
+        );
+        config.palette_file = None;
+        config.palette_name = Some("coral-reef".into());
         assert_eq!(Config::from_command(&config.to_command()), Ok(config));
         let default = Config::default();
         assert_eq!(Config::from_command(&default.to_command()), Ok(default));
@@ -484,6 +540,9 @@ mod tests {
             "--palette '#12'",
             "--palette '#+12345'",
             "--palette '#fff' --palette-file a.toml",
+            "--palette-name nonsense",
+            "--palette-name coral-reef --palette '#fff'",
+            "--palette-name coral-reef --palette-file a.toml",
             "--sweep seed=1:4",
             "--sweep seed=1:4:0",
             "--sweep seed=1:4:0.5",
@@ -522,6 +581,17 @@ mod tests {
         let sweep: Sweep = "density=0.1:1:0.1".parse().unwrap();
         let values: Vec<f64> = (0..sweep.count()).map(|i| sweep.value(i)).collect();
         assert_eq!(values, [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]);
+    }
+
+    #[test]
+    fn built_in_palettes() {
+        for (name, _) in PALETTES {
+            let config = Config {
+                palette_name: Some(name.into()),
+                ..Config::default()
+            };
+            assert_eq!(config.colors().unwrap().len(), 6, "{name}");
+        }
     }
 
     #[test]

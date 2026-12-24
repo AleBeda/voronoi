@@ -31,6 +31,7 @@ voronoi --density 150 --width 1200 --height 800 --wrap torus --seed 42 \
 | `--wrap` | Edges that join seamlessly (see below) | `none` |
 | `--seed` | Random seed | 1 |
 | `--palette` | Comma-separated colors | 6 colors |
+| `--palette-name` | Built-in palette, instead of `--palette` | |
 | `--palette-file` | TOML file with colors, instead of `--palette` | |
 | `--border-width`, `--border-color` | Cell borders; width 0 for none | 2, `#1d1d1d` |
 | `--sweep` | Make many variations (see below) | |
@@ -51,8 +52,9 @@ colors are normally enough; small torus images can need more.
 colors = ["#264653", "#2a9d8f", "#e9c46a"]
 ```
 
-The `palettes` folder has 10 ready-made ones, for example
-`--palette-file palettes/coral-reef.toml`.
+**Built-in palettes:** `autumn-forest`, `coral-reef`, `desert-dusk`,
+`mediterranean`, `moonlit-ink`, `neon-arcade`, `nordic-winter`, `spring-meadow`,
+`stained-glass` and `terrazzo`. Their files are in the `palettes` folder.
 
 **Sweeps:** `--sweep NAME=MIN:MAX:STEP` varies `density`, `width`, `height` or
 `seed`. Several sweeps produce every combination. This writes 16 images, named

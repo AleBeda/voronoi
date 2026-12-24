@@ -1,7 +1,7 @@
 //! The graphical interface. `App::config` is the single source of truth: the
 //! controls and the command pane both edit it and follow it.
 
-use crate::config::{Color, Config, MAX_BORDER, MAX_SIDE, Param, Sweep, Wrap};
+use crate::config::{Color, Config, MAX_BORDER, MAX_SIDE, PALETTES, Param, Sweep, Wrap};
 use crate::render::{self, Image, Raster};
 use eframe::egui::{self, Color32, RichText};
 use std::path::{Path, PathBuf};
@@ -34,8 +34,8 @@ struct App {
     config: Config,
     command: String,
     command_error: Option<String>,
-    /// Contents of the palette file, if one is used.
-    file_colors: Vec<Color>,
+    /// Colors of the built-in palette or palette file, if one is used.
+    loaded_colors: Vec<Color>,
 
     requests: Sender<Config>,
     previews: Receiver<Result<Raster, String>>,
@@ -84,7 +84,7 @@ impl App {
             command: config.to_command(),
             config,
             command_error: None,
-            file_colors: Vec::new(),
+            loaded_colors: Vec::new(),
             requests,
             previews,
             requested: None,
@@ -139,7 +139,7 @@ impl App {
                 Ok(config) => {
                     self.config = config;
                     self.command_error = None;
-                    self.load_palette_file();
+                    self.load_palette();
                 }
                 Err(error) => self.command_error = Some(error),
             }
@@ -147,11 +147,13 @@ impl App {
         ui.add_space(6.0);
     }
 
-    fn load_palette_file(&mut self) {
+    fn load_palette(&mut self) {
         // Errors are reported by the preview, which reads the file as well.
-        self.file_colors = match self.config.palette_file {
-            Some(_) => self.config.colors().unwrap_or_default(),
-            None => Vec::new(),
+        let config = &self.config;
+        self.loaded_colors = if config.palette_name.is_some() || config.palette_file.is_some() {
+            config.colors().unwrap_or_default()
+        } else {
+            Vec::new()
         };
     }
 
@@ -159,8 +161,9 @@ impl App {
         match file_use {
             FileUse::Palette => {
                 self.config.palette_file = Some(path);
+                self.config.palette_name = None;
                 self.config.palette = Config::default().palette;
-                self.load_palette_file();
+                self.load_palette();
             }
             FileUse::Output(i) => {
                 if let Some(output) = self.config.output.get_mut(i) {
@@ -272,11 +275,44 @@ impl App {
     }
 
     fn palette_controls(&mut self, ui: &mut egui::Ui) {
-        ui.strong("Palette");
-        if let Some(path) = self.config.palette_file.clone() {
+        let mut edit = false;
+        ui.horizontal(|ui| {
+            let label = ui.strong("Palette");
+            let config = &self.config;
+            let current = match (&config.palette_name, &config.palette_file) {
+                (Some(name), _) => name,
+                (_, Some(_)) => "From file",
+                _ => "Custom",
+            };
+            let mut selected = current.to_string();
+            egui::ComboBox::from_id_salt("palette")
+                .selected_text(current)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut selected, "Custom".into(), "Custom");
+                    for (name, _) in PALETTES {
+                        ui.selectable_value(&mut selected, name.into(), name);
+                    }
+                })
+                .response
+                .labelled_by(label.id);
+            if selected != current {
+                if selected == "Custom" {
+                    edit = true;
+                } else {
+                    self.config.palette_name = Some(selected);
+                    self.config.palette_file = None;
+                    self.config.palette = Config::default().palette;
+                    self.load_palette();
+                }
+            }
+        });
+        let from_file = self.config.palette_file.is_some();
+        if let Some(path) = &self.config.palette_file {
             ui.label(RichText::new(path.to_string_lossy()).monospace());
+        }
+        if from_file || self.config.palette_name.is_some() {
             ui.horizontal_wrapped(|ui| {
-                for color in &self.file_colors {
+                for color in &self.loaded_colors {
                     let [r, g, b] = color.0;
                     let (rect, _) =
                         ui.allocate_exact_size(egui::vec2(22.0, 18.0), egui::Sense::hover());
@@ -285,16 +321,11 @@ impl App {
                 }
             });
             ui.horizontal(|ui| {
-                if ui.button("Reload").clicked() {
-                    self.load_palette_file();
+                if from_file && ui.button("Reload").clicked() {
+                    self.load_palette();
                     self.requested = None;
                 }
-                if ui.button("Edit colors here").clicked() {
-                    self.config.palette_file = None;
-                    if !self.file_colors.is_empty() {
-                        self.config.palette = std::mem::take(&mut self.file_colors);
-                    }
-                }
+                edit |= ui.button("Edit colors here").clicked();
             });
         } else {
             let palette = &mut self.config.palette;
@@ -314,6 +345,13 @@ impl App {
                     palette.pop();
                 }
             });
+        }
+        if edit {
+            self.config.palette_name = None;
+            self.config.palette_file = None;
+            if !self.loaded_colors.is_empty() {
+                self.config.palette = std::mem::take(&mut self.loaded_colors);
+            }
         }
         if ui.button("Load TOML file…").clicked() {
             open_dialog(ui.ctx(), &self.chosen_sender, FileUse::Palette, || {
@@ -743,6 +781,28 @@ mod tests {
         type_command(&mut harness, "voronoi --seed 5 --wrap doughnut");
         assert!(harness.state().command_error.is_some());
         assert_eq!(harness.state().config.seed, 77);
+    }
+
+    #[test]
+    fn palette_picker() {
+        let mut harness = harness();
+        harness.run_steps(2);
+        harness
+            .get_by_role_and_label(Role::ComboBox, "Palette")
+            .click();
+        harness.run_steps(3);
+        harness.get_by_label("coral-reef").click();
+        harness.run_steps(3);
+        let app = harness.state();
+        assert!(app.command.contains("--palette-name coral-reef"));
+        let colors = app.config.colors().unwrap();
+        assert_eq!(app.loaded_colors, colors);
+        harness.get_by_label("Edit colors here").click();
+        harness.run_steps(2);
+        let app = harness.state();
+        assert_eq!(app.config.palette, colors);
+        assert_eq!(app.config.palette_name, None);
+        assert_eq!(app.command, app.config.to_command());
     }
 
     #[test]
