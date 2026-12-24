@@ -51,6 +51,9 @@ colors are normally enough; small torus images can need more.
 colors = ["#264653", "#2a9d8f", "#e9c46a"]
 ```
 
+The `palettes` folder has 10 ready-made ones, for example
+`--palette-file palettes/coral-reef.toml`.
+
 **Sweeps:** `--sweep NAME=MIN:MAX:STEP` varies `density`, `width`, `height` or
 `seed`. Several sweeps produce every combination. This writes 16 images, named
 like `out_density-50_seed-1.png`:
