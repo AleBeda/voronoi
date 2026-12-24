@@ -13,7 +13,9 @@ fn main() -> ExitCode {
     } else {
         let config = config::Config::parse();
         render::export(&config, &AtomicBool::new(false), |path| {
-            println!("{}", path.display())
+            if let Some(path) = path {
+                println!("{}", path.display());
+            }
         })
     };
     if let Err(message) = result {

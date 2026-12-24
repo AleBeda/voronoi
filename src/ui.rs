@@ -6,7 +6,7 @@ use crate::config::{
 };
 use crate::render::{self, Image, Raster};
 use eframe::egui::{self, Color32, RichText};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -48,7 +48,6 @@ struct App {
 
     sweep_index: u64,
     playing: bool,
-    seconds_per_image: f64,
     last_advance: Instant,
 
     export: Option<Arc<Export>>,
@@ -80,8 +79,10 @@ enum FileUse {
 
 /// Progress of a "Save" running in the background.
 struct Export {
-    total: u64,
-    saved: AtomicU64,
+    /// Steps are saved files and GIF frames.
+    total_steps: u64,
+    steps: AtomicU64,
+    files: AtomicU64,
     cancel: AtomicBool,
     result: Mutex<Option<Result<(), String>>>,
 }
@@ -114,7 +115,6 @@ impl App {
             preview_error: None,
             sweep_index: 0,
             playing: false,
-            seconds_per_image: 0.5,
             last_advance: Instant::now(),
             export: None,
             history,
@@ -538,7 +538,7 @@ impl App {
     }
 
     fn output_controls(&mut self, ui: &mut egui::Ui) {
-        let label = ui.strong("Output (.svg, .png, .jpg)");
+        let label = ui.strong("Output (.svg, .png, .jpg, .gif)");
         let mut removed = None;
         let several = self.config.output.len() > 1;
         for (i, output) in self.config.output.iter_mut().enumerate() {
@@ -564,7 +564,8 @@ impl App {
             self.config.output.remove(i);
         }
         if ui.button("Add output").clicked() {
-            let formats = ["png", "svg", "jpg"].map(|e| self.config.output[0].with_extension(e));
+            let formats =
+                ["png", "svg", "jpg", "gif"].map(|e| self.config.output[0].with_extension(e));
             let unused = formats
                 .into_iter()
                 .find(|path| !self.config.output.contains(path));
@@ -578,13 +579,13 @@ impl App {
 
     fn save_controls(&mut self, ui: &mut egui::Ui) {
         if let Some(export) = self.export.clone() {
-            let saved = export.saved.load(Ordering::Relaxed);
+            let steps = export.steps.load(Ordering::Relaxed);
+            let saved = export.files.load(Ordering::Relaxed);
             match &*export.result.lock().unwrap() {
                 None => {
-                    let fraction = saved as f32 / export.total as f32;
-                    ui.add(
-                        egui::ProgressBar::new(fraction).text(format!("{saved}/{}", export.total)),
-                    );
+                    let total = export.total_steps;
+                    let fraction = steps as f32 / total as f32;
+                    ui.add(egui::ProgressBar::new(fraction).text(format!("{steps}/{total}")));
                     if ui.button("Cancel").clicked() {
                         export.cancel.store(true, Ordering::Relaxed);
                     }
@@ -605,13 +606,7 @@ impl App {
         // The command's text can be invalid while `config` is still fine, and
         // `config` may have become invalid during this very frame.
         let valid = self.command_error.is_none() && self.config.validate().is_ok();
-        let files = if valid {
-            self.config
-                .image_count()
-                .saturating_mul(self.config.output.len() as u64)
-        } else {
-            0
-        };
+        let files = if valid { self.config.file_count() } else { 0 };
         let label = if files > 1 {
             format!("Save {files} files")
         } else {
@@ -622,17 +617,27 @@ impl App {
             .add_enabled(valid, egui::Button::new(RichText::new(label).strong()))
             .on_hover_text(format!("Relative paths are saved in {}", folder.display()));
         if button.clicked() {
+            let has_gif = self.config.gifs().next().is_some();
+            let frames = if has_gif {
+                self.config.image_count()
+            } else {
+                0
+            };
             let export = Arc::new(Export {
-                total: files,
-                saved: AtomicU64::new(0),
+                total_steps: files.saturating_add(frames),
+                steps: AtomicU64::new(0),
+                files: AtomicU64::new(0),
                 cancel: AtomicBool::new(false),
                 result: Mutex::new(None),
             });
             self.export = Some(export.clone());
             let config = self.config.clone();
             std::thread::spawn(move || {
-                let result = render::export(&config, &export.cancel, |_: &Path| {
-                    export.saved.fetch_add(1, Ordering::Relaxed);
+                let result = render::export(&config, &export.cancel, |path| {
+                    export.steps.fetch_add(1, Ordering::Relaxed);
+                    if path.is_some() {
+                        export.files.fetch_add(1, Ordering::Relaxed);
+                    }
                 });
                 *export.result.lock().unwrap() = Some(result);
             });
@@ -661,7 +666,7 @@ impl App {
         self.playing &= count > 1;
         self.sweep_index = self.sweep_index.min(count - 1);
         if self.playing {
-            let interval = Duration::from_secs_f64(self.seconds_per_image);
+            let interval = Duration::from_secs_f64(self.config.frame_time);
             let elapsed = self.last_advance.elapsed();
             if elapsed < interval {
                 ctx.request_repaint_after(interval - elapsed);
@@ -695,8 +700,8 @@ impl App {
                 ui.add(egui::Slider::new(&mut number, 1..=count).text(format!("of {count}")));
                 self.sweep_index = number - 1;
                 ui.add(
-                    egui::DragValue::new(&mut self.seconds_per_image)
-                        .range(0.05..=10.0)
+                    egui::DragValue::new(&mut self.config.frame_time)
+                        .range(0.02..=60.0)
                         .speed(0.01)
                         .suffix(" s per image"),
                 );
@@ -859,6 +864,7 @@ mod tests {
     use eframe::egui::accesskit::Role;
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
+    use std::path::Path;
 
     fn harness() -> Harness<'static, App> {
         Harness::builder()
@@ -1100,6 +1106,29 @@ mod tests {
     }
 
     #[test]
+    fn saves_a_sweep_as_gif() {
+        let path = std::env::temp_dir().join(format!("voronoi-ui-{}.gif", std::process::id()));
+        let mut harness = harness();
+        harness.run_steps(2);
+        let mut command = "voronoi --width 90 --height 60 --sweep seed=1:9:1 -o ".to_string();
+        command += &path.to_string_lossy();
+        type_command(&mut harness, &command);
+        harness.get_by_label("Save").click();
+        for _ in 0..500 {
+            harness.run_steps(1);
+            std::thread::sleep(Duration::from_millis(10));
+            if harness.query_by_label("Saved 1 file(s).").is_some() {
+                let export = harness.state().export.clone().unwrap();
+                assert_eq!(export.steps.load(Ordering::Relaxed), 10);
+                assert_eq!(export.total_steps, 10);
+                std::fs::remove_file(&path).unwrap();
+                return;
+            }
+        }
+        panic!("not saved");
+    }
+
+    #[test]
     fn invalid_sweep_is_reported() {
         let mut harness = harness();
         harness.get_by_label("Sweep seed").click();
@@ -1125,7 +1154,7 @@ mod tests {
             harness.state().texture.as_ref().unwrap().resolution(),
             [300, 200]
         );
-        harness.state_mut().seconds_per_image = 0.05;
+        harness.state_mut().config.frame_time = 0.05;
         harness.get_by_label("Play").click();
         for _ in 0..200 {
             harness.run_steps(1);

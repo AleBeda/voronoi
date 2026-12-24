@@ -4,6 +4,8 @@ use crate::config::{Color, ColorBy, Config, Format};
 use crate::voronoi::{self, Pebble, Piece};
 use rayon::prelude::*;
 use resvg::{tiny_skia, usvg};
+use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::fmt::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -215,12 +217,13 @@ fn fragment(points: &[delaunator::Point], stroke_width: f64, text: String) -> Fr
     }
 }
 
-/// Write every image of the configuration, calling `saved` after each file.
+/// Write every image of the configuration. Calls `progress` with the path of
+/// each file once it is saved, and without one for each finished GIF frame.
 /// Setting `cancel` stops before the next image.
 pub fn export(
     config: &Config,
     cancel: &AtomicBool,
-    saved: impl Fn(&Path) + Sync,
+    progress: impl Fn(Option<&Path>) + Sync,
 ) -> Result<(), String> {
     config.validate()?;
     let colors = config.colors()?;
@@ -232,38 +235,126 @@ pub fn export(
     let pixels = largest("width", config.width) * largest("height", config.height);
     let most = 4 * rayon::current_num_threads() as u64;
     let batch = (MAX_PARALLEL_PIXELS / pixels).clamp(1, most);
+    let mut animation = match config.gifs().next() {
+        Some(_) => Some(new_animation(config)?),
+        None => None,
+    };
     let mut start = 0;
     while start < count {
         let end = start.saturating_add(batch).min(count);
-        (start..end).into_par_iter().try_for_each(|index| {
-            if cancel.load(Ordering::Relaxed) {
-                return Err("cancelled".to_string());
+        let frames: Vec<Option<gif::Frame>> = (start..end)
+            .into_par_iter()
+            .map(|index| {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("cancelled".to_string());
+                }
+                save(&config.image(index), &colors, &progress)
+            })
+            .collect::<Result<_, String>>()?;
+        if let Some(animation) = &mut animation {
+            for frame in frames.iter().flatten() {
+                let result = animation.write_lzw_pre_encoded_frame(frame);
+                result.map_err(|e| format!("cannot create GIF: {e}"))?;
             }
-            save(&config.image(index), &colors, &saved)
-        })?;
+        }
         start = end;
+    }
+    if let Some(animation) = animation {
+        let result = animation.into_inner();
+        let bytes = result.map_err(|e| format!("cannot create GIF: {e}"))?;
+        for path in config.gifs() {
+            write(path, &bytes)?;
+            progress(Some(path));
+        }
     }
     Ok(())
 }
 
-fn save(config: &Config, colors: &[Color], saved: &impl Fn(&Path)) -> Result<(), String> {
+/// Save one image in all formats except GIF, for which it returns a frame.
+fn save(
+    config: &Config,
+    colors: &[Color],
+    progress: &impl Fn(Option<&Path>),
+) -> Result<Option<gif::Frame<'static>>, String> {
     let image = Image::new(config, colors);
-    let mut raster = None;
+    let needs_raster = |path| Format::of(path).is_ok_and(|format| format != Format::Svg);
+    let raster = if config.output.iter().any(|path| needs_raster(path)) {
+        Some(image.rasterize(u32::MAX)?)
+    } else {
+        None
+    };
     for path in &config.output {
-        let error = |e: &dyn std::fmt::Display| format!("cannot write '{}': {e}", path.display());
-        let format = Format::of(path)?;
-        let bytes = if format == Format::Svg {
-            image.svg().into_bytes()
-        } else {
-            if raster.is_none() {
-                raster = Some(image.rasterize(u32::MAX)?);
-            }
-            encode(raster.as_ref().unwrap(), format).map_err(|e| error(&e))?
+        let bytes = match (Format::of(path)?, &raster) {
+            (Format::Gif, _) => continue,
+            (Format::Svg, _) | (_, None) => image.svg().into_bytes(),
+            (format, Some(raster)) => encode(raster, format)
+                .map_err(|e| format!("cannot encode '{}': {e}", path.display()))?,
         };
-        std::fs::write(path, bytes).map_err(|e| error(&e))?;
-        saved(path);
+        write(path, &bytes)?;
+        progress(Some(path));
     }
-    Ok(())
+    if config.gifs().next().is_none() {
+        return Ok(None);
+    }
+    let frame = raster.map(|raster| gif_frame(&raster, config.frame_time));
+    progress(None);
+    Ok(frame)
+}
+
+fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    std::fs::write(path, bytes).map_err(|e| format!("cannot write '{}': {e}", path.display()))
+}
+
+/// An endlessly looping GIF without frames.
+fn new_animation(config: &Config) -> Result<gif::Encoder<Vec<u8>>, String> {
+    let (width, height) = (config.width as u16, config.height as u16);
+    gif::Encoder::new(Vec::new(), width, height, &[])
+        .and_then(|mut animation| {
+            animation.set_repeat(gif::Repeat::Infinite)?;
+            Ok(animation)
+        })
+        .map_err(|e| format!("cannot create GIF: {e}"))
+}
+
+fn gif_frame(raster: &Raster, seconds: f64) -> gif::Frame<'static> {
+    // A frame has at most 256 colors. Keep the most common ones exactly, which
+    // are those of the cells, and replace the others, mostly from antialiasing.
+    let pixels = raster.rgb.as_chunks::<3>().0;
+    let mut counts: HashMap<[u8; 3], u32> = HashMap::new();
+    for pixel in pixels {
+        *counts.entry(*pixel).or_default() += 1;
+    }
+    let mut colors: Vec<([u8; 3], u32)> = counts.into_iter().collect();
+    colors.sort_unstable_by_key(|&(color, count)| (Reverse(count), color));
+    let palette: Vec<[u8; 3]> = colors.iter().take(256).map(|(color, _)| *color).collect();
+    let nearest = |color: [u8; 3]| -> u8 {
+        let distance = |other: &[u8; 3]| -> u32 {
+            let channels = color.iter().zip(other);
+            channels
+                .map(|(a, b)| u32::from(a.abs_diff(*b)).pow(2))
+                .sum()
+        };
+        let (index, _) = palette
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, other)| distance(other))
+            .expect("an image has at least one color");
+        index as u8
+    };
+    let indices: HashMap<[u8; 3], u8> = colors
+        .par_iter()
+        .map(|(color, _)| (*color, nearest(*color)))
+        .collect();
+    let mut frame = gif::Frame {
+        width: raster.width as u16,
+        height: raster.height as u16,
+        delay: (seconds * 100.0).round() as u16,
+        buffer: pixels.iter().map(|pixel| indices[pixel]).collect(),
+        palette: Some(palette.into_flattened()),
+        ..gif::Frame::default()
+    };
+    frame.make_lzw_pre_encoded();
+    frame
 }
 
 fn encode(raster: &Raster, format: Format) -> image::ImageResult<Vec<u8>> {
@@ -360,6 +451,49 @@ mod tests {
         assert_eq!(blend(&palette, 1.0), palette[1]);
         assert_eq!(blend(&palette, 1.5), Color([50, 100, 25]));
         assert_eq!(blend(&palette, 2.0), palette[0]);
+    }
+
+    #[test]
+    fn gif_contains_the_whole_sweep() {
+        let path = std::env::temp_dir().join(format!("voronoi-{}.gif", std::process::id()));
+        let config = Config {
+            sweep: vec!["evenness=0:3:0.05".parse().unwrap()],
+            frame_time: 0.1,
+            output: vec![path.clone()],
+            ..config()
+        };
+        let steps = std::sync::atomic::AtomicU64::new(0);
+        export(&config, &AtomicBool::new(false), |_| {
+            steps.fetch_add(1, Ordering::Relaxed);
+        })
+        .unwrap();
+        assert_eq!(steps.into_inner(), 62);
+
+        let mut options = gif::DecodeOptions::new();
+        options.set_color_output(gif::ColorOutput::RGBA);
+        let mut decoder = options
+            .read_info(std::fs::File::open(&path).unwrap())
+            .unwrap();
+        let mut count = 0;
+        while let Some(frame) = decoder.read_next_frame().unwrap() {
+            assert_eq!((frame.width, frame.height, frame.delay), (500, 300, 10));
+            // The cells keep their exact colors, and frames are in order.
+            let raster = image(&config.image(count)).rasterize(u32::MAX).unwrap();
+            let pixels = raster.rgb.as_chunks::<3>().0;
+            let decoded = frame.buffer.as_chunks::<4>().0;
+            let exact = pixels
+                .iter()
+                .zip(decoded)
+                .filter(|(a, b)| a[..] == b[..3])
+                .count();
+            assert!(
+                exact as f64 > 0.8 * pixels.len() as f64,
+                "frame {count}: {exact}"
+            );
+            count += 1;
+        }
+        assert_eq!(count, 61);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

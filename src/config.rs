@@ -115,7 +115,12 @@ pub struct Config {
     #[arg(long, value_name = "NAME=MIN:MAX:STEP")]
     pub sweep: Vec<Sweep>,
 
-    /// Output file (.svg, .png, .jpg); repeat to save several formats
+    /// Seconds per image in a GIF
+    #[arg(long, value_name = "SECONDS", default_value_t = 0.5)]
+    pub frame_time: f64,
+
+    /// Output file (.svg, .png, .jpg, .gif); repeat to save several formats. A
+    /// GIF shows all images of a sweep as one animation
     #[arg(short, long, value_name = "FILE", default_value = "voronoi.png")]
     pub output: Vec<PathBuf>,
 }
@@ -318,6 +323,7 @@ pub enum Format {
     Svg,
     Png,
     Jpg,
+    Gif,
 }
 
 impl Format {
@@ -327,8 +333,9 @@ impl Format {
             "svg" => Ok(Format::Svg),
             "png" => Ok(Format::Png),
             "jpg" | "jpeg" => Ok(Format::Jpg),
+            "gif" => Ok(Format::Gif),
             _ => Err(format!(
-                "output '{}' must end in .svg, .png or .jpg",
+                "output '{}' must end in .svg, .png, .jpg or .gif",
                 path.display()
             )),
         }
@@ -380,6 +387,9 @@ impl Config {
         }
         for sweep in &self.sweep {
             args.extend(["--sweep".into(), sweep.to_string()]);
+        }
+        if self.frame_time != 0.5 {
+            args.extend(["--frame-time".into(), self.frame_time.to_string()]);
         }
         for output in &self.output {
             args.extend(["--output".into(), output.to_string_lossy().into()]);
@@ -468,6 +478,12 @@ impl Config {
         for output in &self.output {
             Format::of(output)?;
         }
+        if !(0.02..=60.0).contains(&self.frame_time) {
+            return Err("frame time must be between 0.02 and 60 seconds".into());
+        }
+        if self.gifs().next().is_some() && (width.0 < width.1 || height.0 < height.1) {
+            return Err("a GIF cannot contain a width or height sweep".into());
+        }
         Ok(())
     }
 
@@ -495,6 +511,20 @@ impl Config {
         self.sweep
             .iter()
             .fold(1, |n, s| n.saturating_mul(s.count()))
+    }
+
+    pub fn gifs(&self) -> impl Iterator<Item = &PathBuf> {
+        let is_gif = |path: &&PathBuf| Format::of(path) == Ok(Format::Gif);
+        self.output.iter().filter(is_gif)
+    }
+
+    /// Number of files to save: one per image, except for GIFs.
+    pub fn file_count(&self) -> u64 {
+        let gifs = self.gifs().count();
+        let single = (self.output.len() - gifs) as u64;
+        self.image_count()
+            .saturating_mul(single)
+            .saturating_add(gifs as u64)
     }
 
     /// The configuration of one image, with sweeps replaced by fixed values.
@@ -563,6 +593,7 @@ mod tests {
                 "density=1:2:0.1".parse().unwrap(),
                 "seed=1:4:1".parse().unwrap(),
             ],
+            frame_time: 0.1,
             output: vec!["my 'odd' $name.png".into(), "b.svg".into()],
         };
         assert_eq!(
@@ -616,7 +647,9 @@ mod tests {
             "--sweep width=0:10:1",
             "--sweep wrap=1:2:1",
             "--sweep seed=1:2:1 --sweep seed=1:2:1",
-            "--output a.gif",
+            "--output a.bmp",
+            "--frame-time 0",
+            "--output a.gif --sweep width=100:200:50",
             "--palette '#fff",
             "--nonsense",
             "--seed 1\n--width 5",
@@ -638,6 +671,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config.image_count(), 16);
+        assert_eq!(config.file_count(), 32);
+        let gif = Config {
+            output: vec!["a.gif".into(), "a.png".into()],
+            ..config.clone()
+        };
+        assert_eq!(gif.file_count(), 17);
         let image = config.image(6);
         assert_eq!((image.density, image.seed), (100.0, 3));
         assert_eq!(image.output[0], Path::new("dir/out_density-100_seed-3.png"));

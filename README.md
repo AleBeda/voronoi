@@ -39,7 +39,8 @@ voronoi --density 150 --width 1200 --height 800 --wrap torus --seed 42 \
 | `--border-width`, `--border-color` | Cell borders; width 0 for none | 2, `#1d1d1d` |
 | `--corner-radius` | Rounds the cells; the border fills the gaps | 0 |
 | `--sweep` | Make many variations (see below) | |
-| `-o`, `--output` | `.svg`, `.png` or `.jpg` file; repeatable | `voronoi.png` |
+| `--frame-time` | Seconds per image in a GIF | 0.5 |
+| `-o`, `--output` | `.svg`, `.png`, `.jpg` or `.gif` file; repeatable | `voronoi.png` |
 
 Existing output files are overwritten.
 
@@ -69,6 +70,13 @@ like `out_density-50_seed-1.png`:
 
 ```sh
 voronoi --sweep density=50:200:50 --sweep seed=1:4:1 -o out.png
+```
+
+**Animations:** a `.gif` output shows all images of a sweep in one looping file.
+Evenness changes smoothly, so it suits this best:
+
+```sh
+voronoi --sweep evenness=0:4:0.05 --frame-time 0.05 -o morph.gif
 ```
 
 Work is spread over all CPU cores. Set `RAYON_NUM_THREADS` to use fewer.
