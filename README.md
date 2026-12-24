@@ -1,0 +1,67 @@
+# voronoi
+
+Generates Voronoi tessellation images on macOS, from the command line or a UI.
+The same seed and parameters always give the same image.
+
+## Install
+
+With [Rust](https://rustup.rs) installed, run this in the project folder:
+
+```sh
+cargo install --path . --locked
+```
+
+## UI
+
+Run `voronoi` without arguments. The command pane at the bottom always shows
+the terminal command for the current settings. Copy it to reproduce the images
+in a terminal, or edit it to update the controls.
+
+## Command line
+
+```sh
+voronoi --density 150 --width 1200 --height 800 --wrap torus --seed 42 \
+  --palette '#264653,#2a9d8f,#e9c46a,#e76f51' -o tiles.png -o tiles.svg
+```
+
+| Option | Meaning | Default |
+| --- | --- | --- |
+| `--density` | Points per megapixel | 100 |
+| `--width`, `--height` | Canvas size in pixels, up to 16384 | 1200, 800 |
+| `--wrap` | Edges that join seamlessly (see below) | `none` |
+| `--seed` | Random seed | 1 |
+| `--palette` | Comma-separated colors | 6 colors |
+| `--palette-file` | TOML file with colors, instead of `--palette` | |
+| `--border-width`, `--border-color` | Cell borders; width 0 for none | 2, `#1d1d1d` |
+| `--sweep` | Make many variations (see below) | |
+| `-o`, `--output` | `.svg`, `.png` or `.jpg` file; repeatable | `voronoi.png` |
+
+Existing output files are overwritten.
+
+**Wraparound:** `vertical` is an upright cylinder, where the left and right edges
+join. `horizontal` is a lying cylinder, where the top and bottom edges join.
+`torus` joins both pairs, so the image tiles in every direction.
+
+**Colors:** neighboring cells get different colors where the palette allows. Four
+colors are normally enough; small torus images can need more.
+
+**Palette file:**
+
+```toml
+colors = ["#264653", "#2a9d8f", "#e9c46a"]
+```
+
+**Sweeps:** `--sweep NAME=MIN:MAX:STEP` varies `density`, `width`, `height` or
+`seed`. Several sweeps produce every combination. This writes 16 images, named
+like `out_density-50_seed-1.png`:
+
+```sh
+voronoi --sweep density=50:200:50 --sweep seed=1:4:1 -o out.png
+```
+
+Work is spread over all CPU cores. Set `RAYON_NUM_THREADS` to use fewer.
+
+## License
+
+Licensed under either of [Apache License 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT), at your option.

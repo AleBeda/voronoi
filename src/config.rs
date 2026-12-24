@@ -1,0 +1,544 @@
+//! Image parameters, shared by the CLI and the UI's command pane.
+
+use clap::{Parser, ValueEnum};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+pub const MAX_SIDE: u32 = 16_384;
+pub const MAX_BORDER: f64 = 1_000.0;
+const MAX_POINTS: f64 = 5_000_000.0;
+/// Largest integer range that `f64` represents exactly.
+const MAX_SWEEP_INT: f64 = 9_007_199_254_740_992.0;
+
+/// Generate deterministic Voronoi tessellation images.
+///
+/// Run without arguments to open the UI.
+#[derive(Parser, Clone, Debug, PartialEq)]
+#[command(name = "voronoi", version)]
+pub struct Config {
+    /// Point density, in points per megapixel
+    #[arg(long, default_value_t = 100.0)]
+    pub density: f64,
+
+    /// Canvas width in pixels
+    #[arg(long, default_value_t = 1200)]
+    pub width: u32,
+
+    /// Canvas height in pixels
+    #[arg(long, default_value_t = 800)]
+    pub height: u32,
+
+    /// Which canvas edges join seamlessly
+    #[arg(long, value_enum, default_value_t = Wrap::None)]
+    pub wrap: Wrap,
+
+    /// Random seed; the same seed and parameters give the same image
+    #[arg(long, default_value_t = 1)]
+    pub seed: u64,
+
+    /// Comma-separated cell colors, e.g. "#264653,#2a9d8f"
+    #[arg(
+        long,
+        value_name = "COLORS",
+        value_delimiter = ',',
+        default_value = "#264653,#2a9d8f,#8ab17d,#e9c46a,#f4a261,#e76f51"
+    )]
+    pub palette: Vec<Color>,
+
+    /// Read cell colors from a TOML file containing: colors = ["#264653", ...]
+    #[arg(long, value_name = "FILE", conflicts_with = "palette")]
+    pub palette_file: Option<PathBuf>,
+
+    /// Border width in pixels; 0 draws no borders
+    #[arg(long, default_value_t = 2.0)]
+    pub border_width: f64,
+
+    /// Border color
+    #[arg(long, value_name = "COLOR", default_value = "#1d1d1d")]
+    pub border_color: Color,
+
+    /// Sweep density, width, height or seed; repeat to combine several sweeps
+    #[arg(long, value_name = "NAME=MIN:MAX:STEP")]
+    pub sweep: Vec<Sweep>,
+
+    /// Output file (.svg, .png, .jpg); repeat to save several formats
+    #[arg(short, long, value_name = "FILE", default_value = "voronoi.png")]
+    pub output: Vec<PathBuf>,
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wrap {
+    /// No edges join
+    None,
+    /// Upright cylinder: left and right edges join
+    Vertical,
+    /// Lying cylinder: top and bottom edges join
+    Horizontal,
+    /// Both pairs of edges join
+    Torus,
+}
+
+impl Wrap {
+    pub fn x(self) -> bool {
+        matches!(self, Wrap::Vertical | Wrap::Torus)
+    }
+
+    pub fn y(self) -> bool {
+        matches!(self, Wrap::Horizontal | Wrap::Torus)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Color(pub [u8; 3]);
+
+impl FromStr for Color {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        let error = || format!("'{s}' is not a color like #2a9d8f");
+        let hex = s.trim();
+        let hex = hex.strip_prefix('#').unwrap_or(hex);
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(error());
+        }
+        let value = u32::from_str_radix(hex, 16).map_err(|_| error())?;
+        match hex.len() {
+            6 => Ok(Color([
+                (value >> 16) as u8,
+                (value >> 8) as u8,
+                value as u8,
+            ])),
+            3 => Ok(Color(
+                [8, 4, 0].map(|shift| (value >> shift & 0xf) as u8 * 17),
+            )),
+            _ => Err(error()),
+        }
+    }
+}
+
+impl fmt::Display for Color {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let [r, g, b] = self.0;
+        write!(f, "#{r:02x}{g:02x}{b:02x}")
+    }
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Param {
+    Density,
+    Width,
+    Height,
+    Seed,
+}
+
+impl Param {
+    pub const ALL: [Param; 4] = [Param::Density, Param::Width, Param::Height, Param::Seed];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Param::Density => "density",
+            Param::Width => "width",
+            Param::Height => "height",
+            Param::Seed => "seed",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sweep {
+    pub param: Param,
+    pub min: f64,
+    pub max: f64,
+    pub step: f64,
+}
+
+impl Sweep {
+    pub fn count(&self) -> u64 {
+        // The tolerance keeps `max` included despite rounding, e.g. 0:1:0.1.
+        ((self.max - self.min) / self.step + 1e-6).floor() as u64 + 1
+    }
+
+    pub fn value(&self, index: u64) -> f64 {
+        let value = self.min + index as f64 * self.step;
+        if self.param == Param::Density {
+            (value * 1e6).round() / 1e6
+        } else {
+            value
+        }
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        let Sweep { min, max, step, .. } = *self;
+        let name = self.param.name();
+        if ![min, max, step].iter().all(|v| v.is_finite()) {
+            return Err(format!("sweep {name}: values must be finite numbers"));
+        }
+        if min > max {
+            return Err(format!("sweep {name}: min must not exceed max"));
+        }
+        if self.param == Param::Density {
+            if step < 1e-6 {
+                return Err("sweep density: step must be at least 0.000001".into());
+            }
+        } else {
+            if [min, max, step].iter().any(|v| v.fract() != 0.0) {
+                return Err(format!("sweep {name}: values must be whole numbers"));
+            }
+            if step < 1.0 {
+                return Err(format!("sweep {name}: step must be at least 1"));
+            }
+            if min < 0.0 || max > MAX_SWEEP_INT {
+                return Err(format!("sweep {name}: values must be between 0 and 2^53"));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl FromStr for Sweep {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        let error = || "expected NAME=MIN:MAX:STEP, e.g. density=50:200:50".to_string();
+        let (name, range) = s.split_once('=').ok_or_else(error)?;
+        let param = Param::ALL
+            .into_iter()
+            .find(|p| p.name() == name)
+            .ok_or("can only sweep density, width, height or seed")?;
+        let values: Vec<f64> = range
+            .split(':')
+            .map(|v| v.parse().map_err(|_| error()))
+            .collect::<Result<_, _>>()?;
+        let [min, max, step] = values[..] else {
+            return Err(error());
+        };
+        Ok(Sweep {
+            param,
+            min,
+            max,
+            step,
+        })
+    }
+}
+
+impl fmt::Display for Sweep {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(
+            f,
+            "{}={}:{}:{}",
+            self.param.name(),
+            self.min,
+            self.max,
+            self.step
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    Svg,
+    Png,
+    Jpg,
+}
+
+impl Format {
+    pub fn of(path: &Path) -> Result<Format, String> {
+        let extension = path.extension().unwrap_or_default().to_string_lossy();
+        match extension.to_ascii_lowercase().as_str() {
+            "svg" => Ok(Format::Svg),
+            "png" => Ok(Format::Png),
+            "jpg" | "jpeg" => Ok(Format::Jpg),
+            _ => Err(format!(
+                "output '{}' must end in .svg, .png or .jpg",
+                path.display()
+            )),
+        }
+    }
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config::parse_from(["voronoi"])
+    }
+}
+
+impl Config {
+    /// The terminal command that reproduces this configuration.
+    pub fn to_command(&self) -> String {
+        let mut args = vec![
+            "voronoi".to_string(),
+            "--density".into(),
+            self.density.to_string(),
+            "--width".into(),
+            self.width.to_string(),
+            "--height".into(),
+            self.height.to_string(),
+            "--wrap".into(),
+            self.wrap.to_possible_value().unwrap().get_name().into(),
+            "--seed".into(),
+            self.seed.to_string(),
+        ];
+        if let Some(file) = &self.palette_file {
+            args.extend(["--palette-file".into(), file.to_string_lossy().into()]);
+        } else {
+            let colors: Vec<String> = self.palette.iter().map(Color::to_string).collect();
+            args.extend(["--palette".into(), colors.join(",")]);
+        }
+        args.extend(["--border-width".into(), self.border_width.to_string()]);
+        args.extend(["--border-color".into(), self.border_color.to_string()]);
+        for sweep in &self.sweep {
+            args.extend(["--sweep".into(), sweep.to_string()]);
+        }
+        for output in &self.output {
+            args.extend(["--output".into(), output.to_string_lossy().into()]);
+        }
+        let quoted: Vec<_> = args
+            .iter()
+            .map(|arg| shlex::try_quote(arg).unwrap_or_default())
+            .collect();
+        quoted.join(" ")
+    }
+
+    /// Parse a terminal command, as typed in the UI's command pane.
+    pub fn from_command(command: &str) -> Result<Config, String> {
+        let command = command.replace("\\\n", "");
+        if command.trim().contains('\n') {
+            return Err("end each line but the last with '\\'".into());
+        }
+        let mut args = shlex::split(&command).ok_or("unfinished quote or escape")?;
+        let program = args.first().map(Path::new).and_then(Path::file_name);
+        if program.is_none_or(|name| name != "voronoi") {
+            return Err("the command must start with 'voronoi'".into());
+        }
+        // A shell would expand these before the program sees them.
+        if let Ok(home) = std::env::var("HOME") {
+            for arg in &mut args {
+                if let Some(rest) = arg.strip_prefix("~/") {
+                    *arg = format!("{home}/{rest}");
+                }
+            }
+        }
+        let config = Config::try_parse_from(args).map_err(|e| {
+            use clap::error::ErrorKind;
+            match e.kind() {
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => {
+                    "--help and --version only work in a terminal".to_string()
+                }
+                _ => {
+                    let text = e.to_string();
+                    let first = text.split("\n\n").next().unwrap_or_default();
+                    first.trim_start_matches("error: ").trim().to_string()
+                }
+            }
+        })?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        for (i, sweep) in self.sweep.iter().enumerate() {
+            sweep.validate()?;
+            if self.sweep[..i].iter().any(|s| s.param == sweep.param) {
+                return Err(format!("{} is swept twice", sweep.param.name()));
+            }
+        }
+        // Checking the extremes of every sweep covers all the values between.
+        let range = |param: Param, fixed: f64| {
+            let sweep = self.sweep.iter().find(|s| s.param == param);
+            sweep.map_or((fixed, fixed), |s| (s.min, s.max))
+        };
+        let density = range(Param::Density, self.density);
+        if !(density.0 > 0.0 && density.1.is_finite()) {
+            return Err("density must be greater than 0".into());
+        }
+        let width = range(Param::Width, self.width.into());
+        let height = range(Param::Height, self.height.into());
+        for (name, (min, max)) in [("width", width), ("height", height)] {
+            if min < 1.0 || max > MAX_SIDE.into() {
+                return Err(format!("{name} must be between 1 and {MAX_SIDE}"));
+            }
+        }
+        if density.1 * width.1 * height.1 / 1e6 > MAX_POINTS {
+            return Err(format!(
+                "too many points (over {MAX_POINTS}); lower density or size"
+            ));
+        }
+        if !(0.0..=MAX_BORDER).contains(&self.border_width) {
+            return Err(format!("border width must be between 0 and {MAX_BORDER}"));
+        }
+        for output in &self.output {
+            Format::of(output)?;
+        }
+        Ok(())
+    }
+
+    /// The cell colors, read from the palette file if there is one.
+    pub fn colors(&self) -> Result<Vec<Color>, String> {
+        let Some(path) = &self.palette_file else {
+            return Ok(self.palette.clone());
+        };
+        #[derive(serde::Deserialize)]
+        struct PaletteFile {
+            colors: Vec<String>,
+        }
+        let error = |e: &dyn fmt::Display| format!("palette file '{}': {e}", path.display());
+        let text = std::fs::read_to_string(path).map_err(|e| error(&e))?;
+        let file: PaletteFile = toml::from_str(&text).map_err(|e| error(&e))?;
+        if file.colors.is_empty() {
+            return Err(error(&"no colors"));
+        }
+        let colors: Result<_, String> = file.colors.iter().map(|c| c.parse()).collect();
+        colors.map_err(|e| error(&e))
+    }
+
+    pub fn point_count(&self) -> usize {
+        let area = f64::from(self.width) * f64::from(self.height);
+        ((self.density * area / 1e6).round() as usize).max(1)
+    }
+
+    /// Number of images: every combination of the swept values.
+    pub fn image_count(&self) -> u64 {
+        self.sweep
+            .iter()
+            .fold(1, |n, s| n.saturating_mul(s.count()))
+    }
+
+    /// The configuration of one image, with sweeps replaced by fixed values.
+    /// The last sweep varies fastest.
+    pub fn image(&self, mut index: u64) -> Config {
+        let mut config = self.clone();
+        let mut suffix = String::new();
+        for sweep in self.sweep.iter().rev() {
+            let value = sweep.value(index % sweep.count());
+            index /= sweep.count();
+            match sweep.param {
+                Param::Density => config.density = value,
+                Param::Width => config.width = value as u32,
+                Param::Height => config.height = value as u32,
+                Param::Seed => config.seed = value as u64,
+            }
+            suffix = format!("_{}-{value}{suffix}", sweep.param.name());
+        }
+        config.sweep.clear();
+        for output in &mut config.output {
+            let mut name = output.file_stem().unwrap_or_default().to_os_string();
+            name.push(&suffix);
+            name.push(".");
+            name.push(output.extension().unwrap_or_default());
+            output.set_file_name(name);
+        }
+        config
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_round_trip() {
+        let mut config = Config {
+            density: 12.5,
+            width: 640,
+            height: 333,
+            wrap: Wrap::Torus,
+            seed: u64::MAX,
+            palette: vec![Color([1, 2, 3]), Color([255, 0, 170])],
+            palette_file: None,
+            border_width: 0.75,
+            border_color: Color([9, 8, 7]),
+            sweep: vec![
+                "density=1:2:0.1".parse().unwrap(),
+                "seed=1:4:1".parse().unwrap(),
+            ],
+            output: vec!["my 'odd' $name.png".into(), "b.svg".into()],
+        };
+        assert_eq!(
+            Config::from_command(&config.to_command()),
+            Ok(config.clone())
+        );
+        config.palette = Config::default().palette;
+        config.palette_file = Some("my palette.toml".into());
+        assert_eq!(Config::from_command(&config.to_command()), Ok(config));
+        let default = Config::default();
+        assert_eq!(Config::from_command(&default.to_command()), Ok(default));
+    }
+
+    #[test]
+    fn multi_line_command() {
+        let config = Config::from_command("voronoi --seed 7 \\\n  --palette '#fff,#000'").unwrap();
+        assert_eq!(config.seed, 7);
+        assert_eq!(config.palette, [Color([255; 3]), Color([0; 3])]);
+    }
+
+    #[test]
+    fn invalid_commands() {
+        for args in [
+            "--density 0",
+            "--density nan",
+            "--width 0",
+            "--width 99999",
+            "--density 1000000 --width 9999 --height 9999",
+            "--border-width -1",
+            "--palette '#12'",
+            "--palette '#+12345'",
+            "--palette '#fff' --palette-file a.toml",
+            "--sweep seed=1:4",
+            "--sweep seed=1:4:0",
+            "--sweep seed=1:4:0.5",
+            "--sweep seed=4:1:1",
+            "--sweep width=0:10:1",
+            "--sweep wrap=1:2:1",
+            "--sweep seed=1:2:1 --sweep seed=1:2:1",
+            "--output a.gif",
+            "--palette '#fff",
+            "--nonsense",
+            "--seed 1\n--width 5",
+            "--help",
+        ] {
+            assert!(
+                Config::from_command(&format!("voronoi {args}")).is_err(),
+                "{args}"
+            );
+        }
+        assert!(Config::from_command("").is_err());
+        assert!(Config::from_command("ls").is_err());
+    }
+
+    #[test]
+    fn sweep_expansion() {
+        let config = Config::from_command(
+            "voronoi --sweep density=50:200:50 --sweep seed=1:4:1 -o dir/out.png -o out.svg",
+        )
+        .unwrap();
+        assert_eq!(config.image_count(), 16);
+        let image = config.image(6);
+        assert_eq!((image.density, image.seed), (100.0, 3));
+        assert_eq!(image.output[0], Path::new("dir/out_density-100_seed-3.png"));
+        assert_eq!(image.output[1], Path::new("out_density-100_seed-3.svg"));
+        assert!(image.sweep.is_empty());
+
+        let sweep: Sweep = "density=0.1:1:0.1".parse().unwrap();
+        let values: Vec<f64> = (0..sweep.count()).map(|i| sweep.value(i)).collect();
+        assert_eq!(values, [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]);
+    }
+
+    #[test]
+    fn palette_file() {
+        let path = std::env::temp_dir().join(format!("voronoi-{}.toml", std::process::id()));
+        let config = Config {
+            palette_file: Some(path.clone()),
+            ..Config::default()
+        };
+        std::fs::write(&path, "colors = [\"#102030\", \"#fff\"]").unwrap();
+        assert_eq!(
+            config.colors(),
+            Ok(vec![Color([16, 32, 48]), Color([255; 3])])
+        );
+        std::fs::write(&path, "colors = []").unwrap();
+        assert!(config.colors().is_err());
+        std::fs::remove_file(&path).unwrap();
+        assert!(config.colors().is_err());
+    }
+}

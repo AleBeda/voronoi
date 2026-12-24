@@ -1,0 +1,708 @@
+//! The graphical interface. `App::config` is the single source of truth: the
+//! controls and the command pane both edit it and follow it.
+
+use crate::config::{Color, Config, MAX_BORDER, MAX_SIDE, Param, Sweep, Wrap};
+use crate::render::{self, Image, Raster};
+use eframe::egui::{self, Color32, RichText};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const MAX_PREVIEW_SIDE: u32 = 2048;
+const TERMINAL_BACKGROUND: Color32 = Color32::from_rgb(18, 18, 18);
+const TERMINAL_TEXT: Color32 = Color32::from_rgb(140, 230, 140);
+
+pub fn run() -> Result<(), String> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1200.0, 820.0])
+            .with_min_inner_size([760.0, 520.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Voronoi",
+        options,
+        Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)))),
+    )
+    .map_err(|e| e.to_string())
+}
+
+struct App {
+    /// The latest settings; may be invalid while the controls are being edited.
+    config: Config,
+    command: String,
+    command_error: Option<String>,
+    /// Contents of the palette file, if one is used.
+    file_colors: Vec<Color>,
+
+    requests: Sender<Config>,
+    previews: Receiver<Result<Raster, String>>,
+    requested: Option<Config>,
+    drawing: bool,
+    texture: Option<egui::TextureHandle>,
+    preview_error: Option<String>,
+
+    sweep_index: u64,
+    playing: bool,
+    seconds_per_image: f64,
+    last_advance: Instant,
+
+    export: Option<Arc<Export>>,
+}
+
+/// Progress of a "Save" running in the background.
+struct Export {
+    total: u64,
+    saved: AtomicU64,
+    cancel: AtomicBool,
+    result: Mutex<Option<Result<(), String>>>,
+}
+
+impl App {
+    fn new(ctx: &egui::Context) -> App {
+        let (requests, incoming) = channel();
+        let (outgoing, previews) = channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || draw_previews(&incoming, &outgoing, &ctx));
+        let config = Config::default();
+        App {
+            command: config.to_command(),
+            config,
+            command_error: None,
+            file_colors: Vec::new(),
+            requests,
+            previews,
+            requested: None,
+            drawing: false,
+            texture: None,
+            preview_error: None,
+            sweep_index: 0,
+            playing: false,
+            seconds_per_image: 0.5,
+            last_advance: Instant::now(),
+            export: None,
+        }
+    }
+
+    fn command_pane(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(6.0);
+        let label = ui.horizontal(|ui| {
+            let label = ui.strong("Command");
+            if ui.button("Copy").clicked() {
+                ui.ctx().copy_text(self.command.clone());
+            }
+            match &self.command_error {
+                Some(error) => ui.colored_label(ui.visuals().error_fg_color, error),
+                None => ui.weak("Paste into a terminal, or edit here to update the controls."),
+            };
+            label.id
+        });
+        ui.add_space(2.0);
+        let edit = egui::TextEdit::multiline(&mut self.command)
+            .id_salt("command")
+            .font(egui::TextStyle::Monospace)
+            .text_color(TERMINAL_TEXT)
+            .background_color(TERMINAL_BACKGROUND)
+            .desired_width(f32::INFINITY)
+            .desired_rows(4)
+            // A line break would end the command in a terminal.
+            .return_key(None);
+        if ui.add(edit).labelled_by(label.inner).changed() {
+            match Config::from_command(&self.command) {
+                Ok(config) => {
+                    self.config = config;
+                    self.command_error = None;
+                    self.load_palette_file();
+                }
+                Err(error) => self.command_error = Some(error),
+            }
+        }
+        ui.add_space(6.0);
+    }
+
+    fn load_palette_file(&mut self) {
+        // Errors are reported by the preview, which reads the file as well.
+        self.file_colors = match self.config.palette_file {
+            Some(_) => self.config.colors().unwrap_or_default(),
+            None => Vec::new(),
+        };
+    }
+
+    fn controls(&mut self, ui: &mut egui::Ui) {
+        let before = self.config.clone();
+        ui.add_space(6.0);
+        egui::Grid::new("parameters")
+            .num_columns(2)
+            .spacing([12.0, 8.0])
+            .show(ui, |ui| {
+                let config = &mut self.config;
+                let density_speed = (config.density * 0.01).max(0.01);
+                let label = ui.label("Density").on_hover_text("Points per megapixel");
+                ui.add(
+                    egui::DragValue::new(&mut config.density)
+                        .range(0.000001..=1e6)
+                        .speed(density_speed)
+                        .max_decimals(6),
+                )
+                .labelled_by(label.id);
+                ui.end_row();
+
+                let label = ui.label("Width");
+                ui.add(
+                    egui::DragValue::new(&mut config.width)
+                        .range(1..=MAX_SIDE)
+                        .suffix(" px"),
+                )
+                .labelled_by(label.id);
+                ui.end_row();
+
+                let label = ui.label("Height");
+                ui.add(
+                    egui::DragValue::new(&mut config.height)
+                        .range(1..=MAX_SIDE)
+                        .suffix(" px"),
+                )
+                .labelled_by(label.id);
+                ui.end_row();
+
+                let label = ui.label("Wraparound");
+                egui::ComboBox::from_id_salt("wrap")
+                    .selected_text(wrap_name(config.wrap))
+                    .show_ui(ui, |ui| {
+                        for wrap in [Wrap::None, Wrap::Vertical, Wrap::Horizontal, Wrap::Torus] {
+                            ui.selectable_value(&mut config.wrap, wrap, wrap_name(wrap));
+                        }
+                    })
+                    .response
+                    .labelled_by(label.id);
+                ui.end_row();
+
+                let label = ui.label("Seed");
+                ui.horizontal(|ui| {
+                    // A text field, because sliders cannot represent every u64.
+                    let mut text = config.seed.to_string();
+                    let edit = egui::TextEdit::singleline(&mut text).desired_width(90.0);
+                    if ui.add(edit).labelled_by(label.id).changed() {
+                        if text.is_empty() {
+                            config.seed = 0;
+                        } else if let Ok(seed) = text.parse() {
+                            config.seed = seed;
+                        }
+                    }
+                    if ui.button("Random").clicked() {
+                        let now =
+                            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+                        config.seed = u64::from(now.unwrap_or_default().subsec_micros());
+                    }
+                });
+                ui.end_row();
+
+                let label = ui.label("Border width");
+                ui.add(
+                    egui::DragValue::new(&mut config.border_width)
+                        .range(0.0..=MAX_BORDER)
+                        .speed(0.05)
+                        .max_decimals(2)
+                        .suffix(" px"),
+                )
+                .labelled_by(label.id);
+                ui.end_row();
+
+                ui.label("Border color");
+                ui.color_edit_button_srgb(&mut config.border_color.0);
+                ui.end_row();
+            });
+
+        ui.separator();
+        self.palette_controls(ui);
+        ui.separator();
+        self.sweep_controls(ui);
+        ui.separator();
+        self.output_controls(ui);
+
+        if self.config != before {
+            self.command = self.config.to_command();
+            self.command_error = self.config.validate().err();
+        }
+    }
+
+    fn palette_controls(&mut self, ui: &mut egui::Ui) {
+        ui.strong("Palette");
+        if let Some(path) = self.config.palette_file.clone() {
+            ui.label(RichText::new(path.to_string_lossy()).monospace());
+            ui.horizontal_wrapped(|ui| {
+                for color in &self.file_colors {
+                    let [r, g, b] = color.0;
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(22.0, 18.0), egui::Sense::hover());
+                    ui.painter()
+                        .rect_filled(rect, 3.0, Color32::from_rgb(r, g, b));
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Reload").clicked() {
+                    self.load_palette_file();
+                    self.requested = None;
+                }
+                if ui.button("Edit colors here").clicked() {
+                    self.config.palette_file = None;
+                    if !self.file_colors.is_empty() {
+                        self.config.palette = std::mem::take(&mut self.file_colors);
+                    }
+                }
+            });
+        } else {
+            let palette = &mut self.config.palette;
+            ui.horizontal_wrapped(|ui| {
+                for color in palette.iter_mut() {
+                    ui.color_edit_button_srgb(&mut color.0);
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Add").clicked() {
+                    palette.push(Color([128; 3]));
+                }
+                if ui
+                    .add_enabled(palette.len() > 1, egui::Button::new("Remove last"))
+                    .clicked()
+                {
+                    palette.pop();
+                }
+            });
+        }
+        if ui.button("Load TOML file…").clicked()
+            && let Some(path) = rfd::FileDialog::new()
+                .add_filter("TOML", &["toml"])
+                .pick_file()
+        {
+            self.config.palette_file = Some(path);
+            self.config.palette = Config::default().palette;
+            self.load_palette_file();
+        }
+    }
+
+    fn sweep_controls(&mut self, ui: &mut egui::Ui) {
+        ui.strong("Sweep");
+        egui::Grid::new("sweeps").num_columns(4).show(ui, |ui| {
+            ui.label("");
+            for heading in ["Min", "Max", "Step"] {
+                ui.weak(heading);
+            }
+            ui.end_row();
+            for param in Param::ALL {
+                let position = self.config.sweep.iter().position(|s| s.param == param);
+                let mut enabled = position.is_some();
+                if ui
+                    .checkbox(&mut enabled, format!("Sweep {}", param.name()))
+                    .changed()
+                {
+                    match position {
+                        Some(i) => drop(self.config.sweep.remove(i)),
+                        None => self.config.sweep.push(default_sweep(&self.config, param)),
+                    }
+                }
+                let sweep = self.config.sweep.iter_mut().find(|s| s.param == param);
+                if let Some(Sweep { min, max, step, .. }) = sweep {
+                    let decimals = if param == Param::Density { 6 } else { 0 };
+                    for value in [min, max, step] {
+                        let speed = (*value * 0.01).max(0.1);
+                        ui.add(
+                            egui::DragValue::new(value)
+                                .range(0.0..=f64::MAX)
+                                .speed(speed)
+                                .max_decimals(decimals),
+                        );
+                    }
+                }
+                ui.end_row();
+            }
+        });
+    }
+
+    fn output_controls(&mut self, ui: &mut egui::Ui) {
+        let label = ui.strong("Output (.svg, .png, .jpg)");
+        let mut removed = None;
+        let several = self.config.output.len() > 1;
+        for (i, output) in self.config.output.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                let mut text = output.to_string_lossy().into_owned();
+                let edit = egui::TextEdit::singleline(&mut text).desired_width(170.0);
+                if ui.add(edit).labelled_by(label.id).changed() {
+                    *output = PathBuf::from(text);
+                }
+                if ui.button("…").on_hover_text("Choose file").clicked()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .set_file_name(output.file_name().unwrap_or_default().to_string_lossy())
+                        .save_file()
+                {
+                    *output = path;
+                }
+                if several && ui.button("Remove").clicked() {
+                    removed = Some(i);
+                }
+            });
+        }
+        if let Some(i) = removed {
+            self.config.output.remove(i);
+        }
+        if ui.button("Add output").clicked() {
+            let formats = ["png", "svg", "jpg"].map(|e| self.config.output[0].with_extension(e));
+            let unused = formats
+                .into_iter()
+                .find(|path| !self.config.output.contains(path));
+            self.config
+                .output
+                .push(unused.unwrap_or_else(|| "voronoi.png".into()));
+        }
+        ui.add_space(6.0);
+        self.save_controls(ui);
+    }
+
+    fn save_controls(&mut self, ui: &mut egui::Ui) {
+        if let Some(export) = self.export.clone() {
+            let saved = export.saved.load(Ordering::Relaxed);
+            match &*export.result.lock().unwrap() {
+                None => {
+                    let fraction = saved as f32 / export.total as f32;
+                    ui.add(
+                        egui::ProgressBar::new(fraction).text(format!("{saved}/{}", export.total)),
+                    );
+                    if ui.button("Cancel").clicked() {
+                        export.cancel.store(true, Ordering::Relaxed);
+                    }
+                    ui.ctx().request_repaint_after(Duration::from_millis(100));
+                    return;
+                }
+                Some(Ok(())) => {
+                    ui.label(format!("Saved {saved} file(s)."));
+                }
+                Some(Err(error)) => {
+                    ui.colored_label(
+                        ui.visuals().error_fg_color,
+                        format!("{error} ({saved} file(s) saved)"),
+                    );
+                }
+            }
+        }
+        // The command's text can be invalid while `config` is still fine, and
+        // `config` may have become invalid during this very frame.
+        let valid = self.command_error.is_none() && self.config.validate().is_ok();
+        let files = if valid {
+            self.config
+                .image_count()
+                .saturating_mul(self.config.output.len() as u64)
+        } else {
+            0
+        };
+        let label = if files > 1 {
+            format!("Save {files} files")
+        } else {
+            "Save".into()
+        };
+        let folder = std::env::current_dir().unwrap_or_default();
+        let button = ui
+            .add_enabled(valid, egui::Button::new(RichText::new(label).strong()))
+            .on_hover_text(format!("Relative paths are saved in {}", folder.display()));
+        if button.clicked() {
+            let export = Arc::new(Export {
+                total: files,
+                saved: AtomicU64::new(0),
+                cancel: AtomicBool::new(false),
+                result: Mutex::new(None),
+            });
+            self.export = Some(export.clone());
+            let config = self.config.clone();
+            std::thread::spawn(move || {
+                let result = render::export(&config, &export.cancel, |_: &Path| {
+                    export.saved.fetch_add(1, Ordering::Relaxed);
+                });
+                *export.result.lock().unwrap() = Some(result);
+            });
+            ui.ctx().request_repaint();
+        }
+    }
+
+    fn update_preview(&mut self, ctx: &egui::Context) {
+        while let Ok(result) = self.previews.try_recv() {
+            self.drawing = false;
+            match result {
+                Ok(Raster { width, height, rgb }) => {
+                    let size = [width as usize, height as usize];
+                    let image = egui::ColorImage::from_rgb(size, &rgb);
+                    self.texture =
+                        Some(ctx.load_texture("preview", image, egui::TextureOptions::LINEAR));
+                    self.preview_error = None;
+                }
+                Err(error) => self.preview_error = Some(error),
+            }
+        }
+        if self.config.validate().is_err() {
+            return;
+        }
+        let count = self.config.image_count();
+        self.playing &= count > 1;
+        self.sweep_index = self.sweep_index.min(count - 1);
+        if self.playing {
+            let interval = Duration::from_secs_f64(self.seconds_per_image);
+            let elapsed = self.last_advance.elapsed();
+            if elapsed < interval {
+                ctx.request_repaint_after(interval - elapsed);
+            } else if !self.drawing {
+                self.sweep_index = (self.sweep_index + 1) % count;
+                self.last_advance = Instant::now();
+                ctx.request_repaint_after(interval);
+            }
+        }
+        let mut wanted = self.config.image(self.sweep_index);
+        // File names do not affect the picture.
+        wanted.output.clear();
+        if self.requested.as_ref() != Some(&wanted) {
+            let _ = self.requests.send(wanted.clone());
+            self.requested = Some(wanted);
+            self.drawing = true;
+        }
+    }
+
+    fn preview(&mut self, ui: &mut egui::Ui) {
+        if self.config.validate().is_ok() && self.config.image_count() > 1 {
+            let count = self.config.image_count();
+            ui.horizontal(|ui| {
+                if ui
+                    .button(if self.playing { "Pause" } else { "Play" })
+                    .clicked()
+                {
+                    self.playing = !self.playing;
+                }
+                let mut number = self.sweep_index + 1;
+                ui.add(egui::Slider::new(&mut number, 1..=count).text(format!("of {count}")));
+                self.sweep_index = number - 1;
+                ui.add(
+                    egui::DragValue::new(&mut self.seconds_per_image)
+                        .range(0.05..=10.0)
+                        .speed(0.01)
+                        .suffix(" s per image"),
+                );
+            });
+            let image = self.config.image(self.sweep_index);
+            let value = |param| match param {
+                Param::Density => image.density.to_string(),
+                Param::Width => image.width.to_string(),
+                Param::Height => image.height.to_string(),
+                Param::Seed => image.seed.to_string(),
+            };
+            let values: Vec<String> = self
+                .config
+                .sweep
+                .iter()
+                .map(|s| format!("{} {}", s.param.name(), value(s.param)))
+                .collect();
+            ui.weak(values.join(", "));
+        }
+        if let Some(error) = &self.preview_error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        if let Some(texture) = &self.texture {
+            ui.centered_and_justified(|ui| {
+                ui.add(egui::Image::new(texture).max_size(ui.available_size()));
+            });
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        egui::Panel::bottom("command").show(ui, |ui| self.command_pane(ui));
+        egui::Panel::left("controls")
+            .resizable(false)
+            .default_size(310.0)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| self.controls(ui));
+            });
+        self.update_preview(&ui.ctx().clone());
+        egui::CentralPanel::default().show(ui, |ui| self.preview(ui));
+    }
+}
+
+/// Draw the most recent request, skipping any that are already outdated.
+fn draw_previews(
+    requests: &Receiver<Config>,
+    results: &Sender<Result<Raster, String>>,
+    ctx: &egui::Context,
+) {
+    while let Ok(mut config) = requests.recv() {
+        while let Ok(newer) = requests.try_recv() {
+            config = newer;
+        }
+        let result = config
+            .colors()
+            .and_then(|colors| Image::new(&config, &colors).rasterize(MAX_PREVIEW_SIDE));
+        if results.send(result).is_err() {
+            return;
+        }
+        ctx.request_repaint();
+    }
+}
+
+fn wrap_name(wrap: Wrap) -> &'static str {
+    match wrap {
+        Wrap::None => "None",
+        Wrap::Vertical => "Vertical cylinder (left-right)",
+        Wrap::Horizontal => "Horizontal cylinder (top-bottom)",
+        Wrap::Torus => "Torus (both)",
+    }
+}
+
+fn default_sweep(config: &Config, param: Param) -> Sweep {
+    let (min, max, step) = match param {
+        Param::Density => (50.0, 200.0, 50.0),
+        Param::Width | Param::Height => (400.0, 1200.0, 400.0),
+        Param::Seed => (1.0, 10.0, 1.0),
+    };
+    // Start a seed sweep from the current seed when it is small enough.
+    let offset = match param {
+        Param::Seed if config.seed < 1 << 50 => config.seed as f64 - 1.0,
+        _ => 0.0,
+    };
+    Sweep {
+        param,
+        min: min + offset,
+        max: max + offset,
+        step,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::accesskit::Role;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+
+    fn harness() -> Harness<'static, App> {
+        Harness::builder()
+            .with_size([1200.0, 820.0])
+            .build_eframe(|cc| App::new(&cc.egui_ctx))
+    }
+
+    /// Replace the command pane's text, as a user would by typing.
+    fn type_command(harness: &mut Harness<App>, command: &str) {
+        let pane = |harness: &Harness<App>, action: &dyn Fn(&egui_kittest::Node)| {
+            action(&harness.get_by_role_and_label(Role::MultilineTextInput, "Command"));
+        };
+        pane(harness, &|node| node.focus());
+        harness.run_steps(2);
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        harness.run_steps(1);
+        pane(harness, &|node| node.type_text(command));
+        harness.run_steps(3);
+        assert_eq!(harness.state().command, command);
+    }
+
+    fn wait_for_preview(harness: &mut Harness<App>) {
+        for _ in 0..500 {
+            harness.run_steps(1);
+            if !harness.state().drawing && harness.state().texture.is_some() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("no preview");
+    }
+
+    #[test]
+    fn controls_update_the_command() {
+        let mut harness = harness();
+        harness.run_steps(2);
+        harness.get_by_label("Sweep seed").click();
+        harness.run_steps(2);
+        harness.get_by_label("Add output").click();
+        harness.run_steps(2);
+        let app = harness.state();
+        assert!(
+            app.command.contains("--sweep 'seed=1:10:1'"),
+            "{}",
+            app.command
+        );
+        assert_eq!(Config::from_command(&app.command), Ok(app.config.clone()));
+        assert_eq!(app.config.output.len(), 2);
+        harness.get_by_label("Save 20 files");
+    }
+
+    #[test]
+    fn command_updates_the_controls() {
+        let mut harness = harness();
+        harness.run_steps(2);
+        let command = "voronoi --seed 77 --wrap torus --width 640 --sweep density=50:200:50";
+        type_command(&mut harness, command);
+        assert_eq!(harness.state().config.seed, 77);
+        let seed = harness
+            .get_by_role_and_label(Role::TextInput, "Seed")
+            .value();
+        assert_eq!(seed.as_deref(), Some("77"));
+        harness.get_by_label("Save 4 files");
+        assert_eq!(harness.state().command_error, None);
+        // The text stays as typed.
+        assert_eq!(harness.state().command, command);
+
+        // Invalid text keeps the last valid settings.
+        type_command(&mut harness, "voronoi --seed 5 --wrap doughnut");
+        assert!(harness.state().command_error.is_some());
+        assert_eq!(harness.state().config.seed, 77);
+    }
+
+    #[test]
+    fn invalid_sweep_is_reported() {
+        let mut harness = harness();
+        harness.get_by_label("Sweep seed").click();
+        harness.run_steps(2);
+        harness.state_mut().config.sweep[0].step = 0.0;
+        harness.run_steps(2);
+        // Any further edit reports the problem.
+        harness.get_by_label("Random").click();
+        harness.run_steps(2);
+        assert!(harness.state().command_error.is_some());
+    }
+
+    #[test]
+    fn preview_plays_the_sweep() {
+        let mut harness = harness();
+        wait_for_preview(&mut harness);
+        type_command(
+            &mut harness,
+            "voronoi --width 300 --height 200 --sweep seed=1:5:1",
+        );
+        wait_for_preview(&mut harness);
+        assert_eq!(
+            harness.state().texture.as_ref().unwrap().resolution(),
+            [300, 200]
+        );
+        harness.state_mut().seconds_per_image = 0.05;
+        harness.get_by_label("Play").click();
+        for _ in 0..200 {
+            harness.run_steps(1);
+            std::thread::sleep(Duration::from_millis(10));
+            if harness.state().sweep_index >= 2 {
+                return;
+            }
+        }
+        panic!("the sweep does not advance");
+    }
+
+    /// Writes a picture of the window to the path in `VORONOI_SCREENSHOT`.
+    #[test]
+    #[ignore = "needs a GPU; for manual inspection"]
+    fn screenshot() {
+        let mut harness = harness();
+        wait_for_preview(&mut harness);
+        type_command(
+            &mut harness,
+            "voronoi --density 300 --wrap torus --seed 77 --sweep density=50:200:50 -o a.png -o a.svg",
+        );
+        wait_for_preview(&mut harness);
+        harness.run_steps(2);
+        let path = std::env::var("VORONOI_SCREENSHOT").unwrap();
+        harness.render().unwrap().save(path).unwrap();
+    }
+}
