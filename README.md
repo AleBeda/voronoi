@@ -15,7 +15,8 @@ cargo install --path . --locked
 
 Run `voronoi` without arguments. The command pane at the bottom always shows
 the terminal command for the current settings. Copy it to reproduce the images
-in a terminal, or edit it to update the controls.
+in a terminal, or edit it to update the controls. Undo and Redo (Cmd+Z and
+Shift+Cmd+Z) cover all settings.
 
 ## Command line
 

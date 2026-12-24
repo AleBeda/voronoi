@@ -52,10 +52,22 @@ struct App {
     last_advance: Instant,
 
     export: Option<Arc<Export>>,
+    history: History,
 
     /// Files chosen in dialogs, which stay open across many frames.
     chosen_sender: Sender<(FileUse, PathBuf)>,
     chosen: Receiver<(FileUse, PathBuf)>,
+}
+
+/// Settings to return to with Undo and Redo.
+struct History {
+    undo: Vec<Config>,
+    redo: Vec<Config>,
+    /// The settings after the last recorded change.
+    current: Config,
+    /// The settings in the last frame, and when they last changed.
+    latest: Config,
+    changed: Instant,
 }
 
 /// What a file dialog was opened for.
@@ -82,6 +94,13 @@ impl App {
         let ctx = ctx.clone();
         std::thread::spawn(move || draw_previews(&incoming, &outgoing, &ctx));
         let config = Config::default();
+        let history = History {
+            undo: Vec::new(),
+            redo: Vec::new(),
+            current: config.clone(),
+            latest: config.clone(),
+            changed: Instant::now(),
+        };
         App {
             command: config.to_command(),
             config,
@@ -98,6 +117,7 @@ impl App {
             seconds_per_image: 0.5,
             last_advance: Instant::now(),
             export: None,
+            history,
             chosen_sender,
             chosen,
         }
@@ -175,7 +195,88 @@ impl App {
         }
     }
 
+    /// Record a change for Undo once it is complete: a whole drag, or typing
+    /// followed by a pause, counts as one change.
+    fn record_change(&mut self, ctx: &egui::Context) {
+        if self.history.latest != self.config {
+            self.history.latest = self.config.clone();
+            self.history.changed = Instant::now();
+        }
+        if self.history.current == self.config {
+            return;
+        }
+        let pause = Duration::from_secs(1);
+        let typing = ctx.text_edit_focused() && self.history.changed.elapsed() < pause;
+        if typing || ctx.input(|input| input.pointer.any_down()) {
+            ctx.request_repaint_after(pause);
+        } else {
+            self.finish_change();
+        }
+    }
+
+    fn finish_change(&mut self) {
+        if self.history.current != self.config && self.config.validate().is_ok() {
+            let previous = std::mem::replace(&mut self.history.current, self.config.clone());
+            self.history.undo.push(previous);
+            self.history.redo.clear();
+        }
+    }
+
+    fn undo_controls(&mut self, ui: &mut egui::Ui) {
+        use egui::{Key, KeyboardShortcut, Modifiers};
+        const UNDO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Z);
+        const REDO: KeyboardShortcut =
+            KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Z);
+        // Text fields use the same keys to undo typing.
+        let (mut undo, mut redo) = (false, false);
+        if !ui.ctx().text_edit_focused() {
+            ui.input_mut(|input| {
+                redo = input.consume_shortcut(&REDO);
+                undo = input.consume_shortcut(&UNDO);
+            });
+        }
+        ui.horizontal(|ui| {
+            let changed = self.history.current != self.config;
+            let can_undo = changed || !self.history.undo.is_empty();
+            let can_redo = !changed && !self.history.redo.is_empty();
+            undo |= ui
+                .add_enabled(can_undo, egui::Button::new("Undo"))
+                .on_hover_text("Cmd+Z")
+                .clicked();
+            redo |= ui
+                .add_enabled(can_redo, egui::Button::new("Redo"))
+                .on_hover_text("Shift+Cmd+Z")
+                .clicked();
+        });
+        if undo || redo {
+            self.finish_change();
+            let History {
+                undo: past,
+                redo: future,
+                current,
+                ..
+            } = &mut self.history;
+            let (from, to) = if undo { (past, future) } else { (future, past) };
+            // Invalid settings were never recorded, so only return from them.
+            let target = if undo && self.config != *current {
+                Some(current.clone())
+            } else {
+                from.pop().inspect(|config| {
+                    to.push(std::mem::replace(current, config.clone()));
+                })
+            };
+            if let Some(config) = target {
+                self.config = config;
+                self.command = self.config.to_command();
+                self.command_error = None;
+                self.load_palette();
+            }
+        }
+    }
+
     fn controls(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(6.0);
+        self.undo_controls(ui);
         let before = self.config.clone();
         while let Ok((file_use, path)) = self.chosen.try_recv() {
             self.use_file(file_use, path);
@@ -636,6 +737,7 @@ impl eframe::App for App {
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| self.controls(ui));
             });
+        self.record_change(&ui.ctx().clone());
         self.update_preview(&ui.ctx().clone());
         egui::CentralPanel::default().show(ui, |ui| self.preview(ui));
     }
@@ -828,6 +930,71 @@ mod tests {
         type_command(&mut harness, "voronoi --seed 5 --wrap doughnut");
         assert!(harness.state().command_error.is_some());
         assert_eq!(harness.state().config.seed, 77);
+    }
+
+    #[test]
+    fn undo_and_redo() {
+        let mut harness = harness();
+        harness.run_steps(2);
+        let start = harness.state().config.clone();
+        harness.get_by_label("Sweep seed").click();
+        harness.run_steps(3);
+        let swept = harness.state().config.clone();
+        // Even quick changes are separate steps.
+        harness.state_mut().config.seed = 41;
+        harness.run_steps(2);
+        harness.state_mut().config.seed = 42;
+        harness.run_steps(2);
+        let last = harness.state().config.clone();
+
+        harness.get_by_label("Undo").click();
+        harness.run_steps(3);
+        assert_eq!(harness.state().config.seed, 41);
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+        harness.run_steps(3);
+        assert_eq!(harness.state().config, swept);
+        harness.get_by_label("Undo").click();
+        harness.run_steps(3);
+        assert_eq!(harness.state().config, start);
+        assert_eq!(harness.state().command, start.to_command());
+        for _ in 0..3 {
+            harness.get_by_label("Redo").click();
+            harness.run_steps(3);
+        }
+        assert_eq!(harness.state().config, last);
+
+        // Invalid settings return to the last valid ones.
+        harness.state_mut().config.density = 0.0;
+        harness.run_steps(2);
+        harness.get_by_label("Undo").click();
+        harness.run_steps(3);
+        assert_eq!(harness.state().config, last);
+
+        // A new change after Undo drops what could be redone.
+        harness.get_by_label("Undo").click();
+        harness.run_steps(3);
+        harness.state_mut().config.seed = 7;
+        harness.run_steps(2);
+        assert!(harness.state().history.redo.is_empty());
+    }
+
+    #[test]
+    fn typing_is_one_undo_step() {
+        let mut harness = harness();
+        harness.run_steps(2);
+        type_command(&mut harness, "voronoi --seed 1");
+        for text in ["2", "3", "4"] {
+            harness.event(egui::Event::Text(text.into()));
+            harness.run_steps(2);
+        }
+        assert_eq!(harness.state().config.seed, 1234);
+        assert!(harness.state().history.undo.is_empty());
+        std::thread::sleep(Duration::from_millis(1100));
+        harness.run_steps(2);
+        assert_eq!(harness.state().history.undo.len(), 1);
+        harness.get_by_label("Undo").click();
+        harness.run_steps(3);
+        assert_eq!(harness.state().config, Config::default());
     }
 
     #[test]
