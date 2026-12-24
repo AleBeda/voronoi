@@ -1,7 +1,7 @@
 //! The graphical interface. `App::config` is the single source of truth: the
 //! controls and the command pane both edit it and follow it.
 
-use crate::config::{Color, Config, MAX_BORDER, MAX_SIDE, PALETTES, Param, Sweep, Wrap};
+use crate::config::{Color, ColorBy, Config, MAX_BORDER, MAX_SIDE, PALETTES, Param, Sweep, Wrap};
 use crate::render::{self, Image, Raster};
 use eframe::egui::{self, Color32, RichText};
 use std::path::{Path, PathBuf};
@@ -353,6 +353,20 @@ impl App {
                 self.config.palette = std::mem::take(&mut self.loaded_colors);
             }
         }
+        ui.horizontal(|ui| {
+            let label = ui.label("Color by");
+            egui::ComboBox::from_id_salt("color_by")
+                .selected_text(color_by_name(self.config.color_by))
+                .show_ui(ui, |ui| {
+                    use ColorBy::{LeftRight, Random, Size, TopBottom};
+                    for color_by in [Random, LeftRight, TopBottom, Size] {
+                        let name = color_by_name(color_by);
+                        ui.selectable_value(&mut self.config.color_by, color_by, name);
+                    }
+                })
+                .response
+                .labelled_by(label.id);
+        });
         if ui.button("Load TOML file…").clicked() {
             open_dialog(ui.ctx(), &self.chosen_sender, FileUse::Palette, || {
                 rfd::AsyncFileDialog::new()
@@ -682,6 +696,15 @@ fn wrap_name(wrap: Wrap) -> &'static str {
         Wrap::Vertical => "Vertical cylinder (left-right)",
         Wrap::Horizontal => "Horizontal cylinder (top-bottom)",
         Wrap::Torus => "Torus (both)",
+    }
+}
+
+fn color_by_name(color_by: ColorBy) -> &'static str {
+    match color_by {
+        ColorBy::Random => "Random",
+        ColorBy::LeftRight => "Gradient, left to right",
+        ColorBy::TopBottom => "Gradient, top to bottom",
+        ColorBy::Size => "Cell size",
     }
 }
 

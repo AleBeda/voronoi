@@ -33,6 +33,7 @@ voronoi --density 150 --width 1200 --height 800 --wrap torus --seed 42 \
 | `--palette` | Comma-separated colors | 6 colors |
 | `--palette-name` | Built-in palette, instead of `--palette` | |
 | `--palette-file` | TOML file with colors, instead of `--palette` | |
+| `--color-by` | `random`, `left-right`, `top-bottom` or `size` | `random` |
 | `--border-width`, `--border-color` | Cell borders; width 0 for none | 2, `#1d1d1d` |
 | `--sweep` | Make many variations (see below) | |
 | `-o`, `--output` | `.svg`, `.png` or `.jpg` file; repeatable | `voronoi.png` |
@@ -43,8 +44,11 @@ Existing output files are overwritten.
 join. `horizontal` is a lying cylinder, where the top and bottom edges join.
 `torus` joins both pairs, so the image tiles in every direction.
 
-**Colors:** neighboring cells get different colors where the palette allows. Four
+**Colors:** by default, neighboring cells get different colors where the palette allows. Four
 colors are normally enough; small torus images can need more.
+`--color-by` blends through the palette instead, across the canvas or from the
+smallest to the largest cell. Along wrapped edges, the gradient loops back to the
+first color to stay seamless.
 
 **Palette file:**
 

@@ -1,6 +1,6 @@
 //! Voronoi geometry and cell coloring.
 
-use crate::config::Config;
+use crate::config::{ColorBy, Config, Wrap};
 use delaunator::{EMPTY, Point, next_halfedge, triangulate};
 use rand_chacha::ChaCha8Rng;
 use rand_chacha::rand_core::{Rng, SeedableRng};
@@ -21,8 +21,9 @@ const MAX_SWAP_AREA: usize = 2000;
 pub struct Diagram {
     /// Visible cell parts. A cell that wraps around has a piece on each side.
     pub pieces: Vec<Piece>,
-    /// Palette index of each cell.
-    pub colors: Vec<usize>,
+    /// Color of each cell as a position in the palette. Fractions lie between a
+    /// color and the next, where the first color follows the last.
+    pub colors: Vec<f64>,
 }
 
 pub struct Piece {
@@ -37,71 +38,67 @@ pub struct Piece {
 pub fn generate(config: &Config, color_count: usize) -> Diagram {
     let size = [f64::from(config.width), f64::from(config.height)];
     let count = config.point_count();
-    let mut rng = ChaCha8Rng::seed_from_u64(config.seed);
-    let sites: Vec<Point> = (0..count)
-        .map(|_| Point {
-            x: unit(&mut rng) * size[0],
-            y: unit(&mut rng) * size[1],
-        })
-        .collect();
+    let sites = sites(config);
 
     // Extend past the canvas so that borders just outside still show their
     // inner half. Wrapped copies only reach half a canvas away.
-    let margin = |side: f64| (config.border_width / 2.0 + 1.0).min(side / 2.0);
-    let (mx, my) = (margin(size[0]), margin(size[1]));
-
-    // Surround the canvas with shifted copies along the wrapped axes, leaving
-    // out those too far away to matter. `cells` maps each copy to its cell.
-    let reach = largest_gap(&sites, size) + 2.0 * mx.max(my);
-    let near = |v: f64, side: f64| v >= -reach && v <= side + reach;
-    let shifts = |wrapped| {
-        if wrapped {
-            &[0.0, -1.0, 1.0][..]
-        } else {
-            &[0.0][..]
-        }
-    };
-    let (mut points, mut cells) = (Vec::new(), Vec::new());
-    for dy in shifts(config.wrap.y()) {
-        for dx in shifts(config.wrap.x()) {
-            for (cell, site) in sites.iter().enumerate() {
-                let point = Point {
-                    x: site.x + dx * size[0],
-                    y: site.y + dy * size[1],
-                };
-                if near(point.x, size[0]) && near(point.y, size[1]) {
-                    points.push(point);
-                    cells.push(cell);
-                }
-            }
-        }
-    }
-    let neighbors = delaunay_neighbors(&points);
-
-    let rectangle = [
-        Point { x: -mx, y: -my },
-        Point {
-            x: size[0] + mx,
-            y: -my,
-        },
-        Point {
-            x: size[0] + mx,
-            y: size[1] + my,
-        },
-        Point {
-            x: -mx,
-            y: size[1] + my,
-        },
-    ];
-    let mut pieces: Vec<Piece> = (0..points.len())
+    let margin = size.map(|side| (config.border_width / 2.0 + 1.0).min(side / 2.0));
+    let tiling = Tiling::new(&sites, size, config.wrap, margin);
+    let mut pieces: Vec<Piece> = (0..tiling.points.len())
         .into_par_iter()
-        .filter_map(|i| build_piece(i, &points, neighbors.as_deref(), &rectangle, &cells, size))
+        .filter_map(|i| tiling.piece(i))
         .collect();
     // Draw in the same order on both sides of a seam.
     pieces.sort_by_key(|piece| piece.cell);
 
+    let colors = match config.color_by {
+        ColorBy::Random => random_colors(&pieces, count, color_count, config.seed),
+        ColorBy::LeftRight => {
+            let positions = sites.iter().map(|p| p.x / size[0]);
+            gradient(positions, color_count, config.wrap.x())
+        }
+        ColorBy::TopBottom => {
+            let positions = sites.iter().map(|p| p.y / size[1]);
+            gradient(positions, color_count, config.wrap.y())
+        }
+        ColorBy::Size => {
+            let cells = whole_cells(&sites, size, config.wrap, 0.0);
+            let areas: Vec<f64> = cells.iter().map(|polygon| area(polygon)).collect();
+            // Ranks use the whole palette evenly, whatever the range of sizes.
+            let mut order: Vec<usize> = (0..count).collect();
+            order.sort_by(|&a, &b| areas[a].total_cmp(&areas[b]));
+            let mut ranks = vec![0.0; count];
+            for (rank, cell) in order.into_iter().enumerate() {
+                ranks[cell] = rank as f64 / (count - 1).max(1) as f64;
+            }
+            gradient(ranks.into_iter(), color_count, false)
+        }
+    };
+    Diagram { pieces, colors }
+}
+
+/// The random points that the cells belong to.
+fn sites(config: &Config) -> Vec<Point> {
+    let mut rng = ChaCha8Rng::seed_from_u64(config.seed);
+    (0..config.point_count())
+        .map(|_| Point {
+            x: unit(&mut rng) * f64::from(config.width),
+            y: unit(&mut rng) * f64::from(config.height),
+        })
+        .collect()
+}
+
+/// Spread positions from 0 to 1 over the palette. A cyclic gradient returns to
+/// the first color at the end, so that it continues across a seam.
+fn gradient(positions: impl Iterator<Item = f64>, color_count: usize, cyclic: bool) -> Vec<f64> {
+    let steps = if cyclic { color_count } else { color_count - 1 };
+    positions.map(|p| p * steps as f64).collect()
+}
+
+/// Random colors that differ between neighbors where possible.
+fn random_colors(pieces: &[Piece], count: usize, color_count: usize, seed: u64) -> Vec<f64> {
     let mut adjacency = vec![Vec::new(); count];
-    for piece in &pieces {
+    for piece in pieces {
         for &other in &piece.neighbors {
             adjacency[piece.cell].push(other);
             adjacency[other].push(piece.cell);
@@ -112,10 +109,158 @@ pub fn generate(config: &Config, color_count: usize) -> Diagram {
         list.dedup();
     });
     // A separate stream keeps the points independent of the coloring.
-    let mut rng = ChaCha8Rng::seed_from_u64(config.seed);
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
     rng.set_stream(1);
     let colors = assign_colors(&adjacency, color_count, &mut rng);
-    Diagram { pieces, colors }
+    colors.into_iter().map(|color| color as f64).collect()
+}
+
+/// The complete polygon of each cell, even where it crosses a wrapped edge.
+/// Along the other axes, cells end `outside` pixels beyond the canvas.
+fn whole_cells(sites: &[Point], size: [f64; 2], wrap: Wrap, outside: f64) -> Vec<Vec<Point>> {
+    let gap = largest_gap(sites, size);
+    let margin = |side: f64, wrapped| {
+        if wrapped {
+            gap.min(side / 2.0)
+        } else {
+            outside
+        }
+    };
+    let margin = [margin(size[0], wrap.x()), margin(size[1], wrap.y())];
+    let tiling = Tiling::new(sites, size, wrap, margin);
+    // The first points are the sites themselves, before their copies.
+    (0..sites.len())
+        .into_par_iter()
+        .map(|i| tiling.piece(i).map_or(Vec::new(), |piece| piece.polygon))
+        .collect()
+}
+
+fn area(polygon: &[Point]) -> f64 {
+    let next = polygon.iter().cycle().skip(1);
+    let twice: f64 = polygon
+        .iter()
+        .zip(next)
+        .map(|(a, b)| a.x * b.y - b.x * a.y)
+        .sum();
+    twice / 2.0
+}
+
+/// The canvas and its surroundings, including copies along the wrapped axes.
+struct Tiling {
+    size: [f64; 2],
+    points: Vec<Point>,
+    /// The cell that each point belongs to.
+    cells: Vec<usize>,
+    /// Delaunay neighbors, or `None` if there are too few points.
+    neighbors: Option<Vec<Vec<usize>>>,
+    /// Cells are cut off at this rectangle.
+    rectangle: [Point; 4],
+}
+
+impl Tiling {
+    /// Prepare cells that are exact up to `margin` pixels outside the canvas.
+    fn new(sites: &[Point], size: [f64; 2], wrap: Wrap, margin: [f64; 2]) -> Tiling {
+        // Leave out copies that are too far away to matter.
+        let [mx, my] = margin;
+        let reach = largest_gap(sites, size) + 2.0 * mx.max(my);
+        let near = |v: f64, side: f64| v >= -reach && v <= side + reach;
+        let (mut points, mut cells) = (Vec::new(), Vec::new());
+        for [dx, dy] in shifts(size, wrap) {
+            for (cell, site) in sites.iter().enumerate() {
+                let point = Point {
+                    x: site.x + dx,
+                    y: site.y + dy,
+                };
+                if near(point.x, size[0]) && near(point.y, size[1]) {
+                    points.push(point);
+                    cells.push(cell);
+                }
+            }
+        }
+        let neighbors = delaunay_neighbors(&points);
+        let (right, bottom) = (size[0] + mx, size[1] + my);
+        let rectangle =
+            [(-mx, -my), (right, -my), (right, bottom), (-mx, bottom)].map(|(x, y)| Point { x, y });
+        Tiling {
+            size,
+            points,
+            cells,
+            neighbors,
+            rectangle,
+        }
+    }
+
+    /// Clip the rectangle to the area closest to point `i`.
+    fn piece(&self, i: usize) -> Option<Piece> {
+        let Tiling { points, cells, .. } = self;
+        // Each vertex carries the neighbor across the edge that starts there.
+        let mut polygon: Vec<(Point, usize)> = self
+            .rectangle
+            .iter()
+            .map(|p| (p.clone(), NO_NEIGHBOR))
+            .collect();
+        match &self.neighbors {
+            Some(neighbors) => {
+                // The triangulation drops duplicate points; they own no area.
+                if neighbors[i].is_empty() {
+                    return None;
+                }
+                for &j in &neighbors[i] {
+                    polygon = clip(&polygon, &points[i], &points[j], j);
+                }
+            }
+            None => {
+                for j in (0..points.len()).filter(|&j| j != i) {
+                    polygon = clip(&polygon, &points[i], &points[j], j);
+                }
+            }
+        }
+        if polygon.len() < 3 {
+            return None;
+        }
+
+        let cell = cells[i];
+        let mut borders = Vec::new();
+        let mut adjacent = Vec::new();
+        for (k, (start, j)) in polygon.iter().enumerate() {
+            if *j == NO_NEIGHBOR {
+                continue;
+            }
+            let end = &polygon[(k + 1) % polygon.len()].0;
+            if i < *j {
+                borders.push([start.clone(), end.clone()]);
+            }
+            // Only visible contact counts, so border width never affects colors.
+            if cells[*j] != cell && length_inside(start, end, self.size) > 1e-6 {
+                adjacent.push(cells[*j]);
+            }
+        }
+        let polygon = polygon.into_iter().map(|(point, _)| point).collect();
+        Some(Piece {
+            cell,
+            polygon,
+            borders,
+            neighbors: adjacent,
+        })
+    }
+}
+
+/// Offsets of the canvas itself, then of its copies along the wrapped axes.
+fn shifts(size: [f64; 2], wrap: Wrap) -> Vec<[f64; 2]> {
+    let along = |wrapped, side: f64| {
+        if wrapped {
+            vec![0.0, -side, side]
+        } else {
+            vec![0.0]
+        }
+    };
+    let mut shifts = Vec::new();
+    for dy in along(wrap.y(), size[1]) {
+        for dx in along(wrap.x(), size[0]) {
+            shifts.push([dx, dy]);
+        }
+    }
+    shifts
 }
 
 /// Uniform in [0, 1).
@@ -157,63 +302,6 @@ fn delaunay_neighbors(points: &[Point]) -> Option<Vec<Vec<usize>>> {
         }
     }
     Some(neighbors)
-}
-
-/// Clip the rectangle to the area closest to point `i`.
-fn build_piece(
-    i: usize,
-    points: &[Point],
-    neighbors: Option<&[Vec<usize>]>,
-    rectangle: &[Point; 4],
-    cells: &[usize],
-    size: [f64; 2],
-) -> Option<Piece> {
-    // Each vertex carries the neighbor across the edge that starts there.
-    let mut polygon: Vec<(Point, usize)> =
-        rectangle.iter().map(|p| (p.clone(), NO_NEIGHBOR)).collect();
-    match neighbors {
-        Some(neighbors) => {
-            // The triangulation drops duplicate points; they own no area.
-            if neighbors[i].is_empty() {
-                return None;
-            }
-            for &j in &neighbors[i] {
-                polygon = clip(&polygon, &points[i], &points[j], j);
-            }
-        }
-        None => {
-            for j in (0..points.len()).filter(|&j| j != i) {
-                polygon = clip(&polygon, &points[i], &points[j], j);
-            }
-        }
-    }
-    if polygon.len() < 3 {
-        return None;
-    }
-
-    let cell = cells[i];
-    let mut borders = Vec::new();
-    let mut adjacent = Vec::new();
-    for (k, (start, j)) in polygon.iter().enumerate() {
-        if *j == NO_NEIGHBOR {
-            continue;
-        }
-        let end = &polygon[(k + 1) % polygon.len()].0;
-        if i < *j {
-            borders.push([start.clone(), end.clone()]);
-        }
-        // Only visible contact counts, so border width never affects colors.
-        if cells[*j] != cell && length_inside(start, end, size) > 1e-6 {
-            adjacent.push(cells[*j]);
-        }
-    }
-    let polygon = polygon.into_iter().map(|(point, _)| point).collect();
-    Some(Piece {
-        cell,
-        polygon,
-        borders,
-        neighbors: adjacent,
-    })
 }
 
 /// Keep the part of a convex polygon that is closer to `site` than to `other`.
@@ -414,7 +502,6 @@ fn swap_colors(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Wrap;
 
     const WRAPS: [Wrap; 4] = [Wrap::None, Wrap::Vertical, Wrap::Horizontal, Wrap::Torus];
 
@@ -429,16 +516,6 @@ mod tests {
             seed,
             ..Config::default()
         }
-    }
-
-    fn area(polygon: &[Point]) -> f64 {
-        let next = polygon.iter().cycle().skip(1);
-        polygon
-            .iter()
-            .zip(next)
-            .map(|(a, b)| a.x * b.y - b.x * a.y)
-            .sum::<f64>()
-            / 2.0
     }
 
     fn cell_at(diagram: &Diagram, x: f64, y: f64) -> usize {
@@ -521,6 +598,68 @@ mod tests {
                 // Too few colors must still work.
                 generate(&config(200, wrap, seed), 1);
             }
+        }
+    }
+
+    #[test]
+    fn whole_cells_fill_the_canvas() {
+        for wrap in WRAPS {
+            for points in [1, 2, 3, 10, 40, 1000] {
+                for seed in 0..10 {
+                    let config = config(points, wrap, seed);
+                    let cells = whole_cells(&sites(&config), [400.0, 300.0], wrap, 0.0);
+                    assert_eq!(cells.len(), points);
+                    let total: f64 = cells.iter().map(|polygon| area(polygon)).sum();
+                    assert!(
+                        (total - 400.0 * 300.0).abs() < 1e-3,
+                        "{wrap:?} {points} {total}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gradients_follow_the_cells() {
+        let with = |color_by, wrap| Config {
+            color_by,
+            ..config(300, wrap, 4)
+        };
+        let sites = sites(&with(ColorBy::Random, Wrap::None));
+        let flat = generate(&with(ColorBy::LeftRight, Wrap::None), 5).colors;
+        let round = generate(&with(ColorBy::LeftRight, Wrap::Torus), 5).colors;
+        for (cell, site) in sites.iter().enumerate() {
+            assert!((flat[cell] - site.x / 400.0 * 4.0).abs() < 1e-9);
+            assert!((round[cell] - site.x / 400.0 * 5.0).abs() < 1e-9);
+        }
+        for wrap in WRAPS {
+            let colors = generate(&with(ColorBy::Size, wrap), 5).colors;
+            let areas: Vec<f64> = whole_cells(&sites, [400.0, 300.0], wrap, 0.0)
+                .iter()
+                .map(|c| area(c))
+                .collect();
+            let (small, large) = (
+                colors.iter().position(|&c| c == 0.0),
+                colors.iter().position(|&c| c == 4.0),
+            );
+            assert_eq!(
+                areas[small.unwrap()],
+                areas.iter().copied().fold(f64::MAX, f64::min)
+            );
+            assert_eq!(
+                areas[large.unwrap()],
+                areas.iter().copied().fold(0.0, f64::max)
+            );
+        }
+        // One cell and one color must work too.
+        for color_by in [ColorBy::LeftRight, ColorBy::TopBottom, ColorBy::Size] {
+            generate(
+                &Config {
+                    color_by,
+                    ..config(1, Wrap::Torus, 1)
+                },
+                1,
+            );
         }
     }
 

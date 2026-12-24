@@ -1,6 +1,6 @@
 //! SVG output, and raster output drawn from that same SVG.
 
-use crate::config::{Color, Config, Format};
+use crate::config::{Color, ColorBy, Config, Format};
 use crate::voronoi;
 use rayon::prelude::*;
 use resvg::{tiny_skia, usvg};
@@ -42,10 +42,11 @@ pub struct Raster {
 
 impl Image {
     pub fn new(config: &Config, colors: &[Color]) -> Image {
-        // Repeated colors would let neighbors look the same.
+        // Repeated colors would let neighbors look the same, but gradients can
+        // use them on purpose.
         let mut palette: Vec<Color> = Vec::new();
         for color in colors {
-            if !palette.contains(color) {
+            if config.color_by != ColorBy::Random || !palette.contains(color) {
                 palette.push(*color);
             }
         }
@@ -54,7 +55,7 @@ impl Image {
             .pieces
             .par_iter()
             .map(|piece| {
-                let color = palette[diagram.colors[piece.cell]];
+                let color = blend(&palette, diagram.colors[piece.cell]);
                 let path = path(&piece.polygon);
                 // The thin outline hides antialiasing gaps between cells.
                 let text = format!("<path fill=\"{color}\" stroke=\"{color}\" stroke-width=\"1.1\" d=\"{path}Z\"/>\n");
@@ -158,6 +159,18 @@ impl Image {
             })?;
         Ok(Raster { width, height, rgb })
     }
+}
+
+/// The color at a position in the palette; see `Diagram::colors`.
+fn blend(palette: &[Color], position: f64) -> Color {
+    let index = position as usize;
+    let fraction = position - index as f64;
+    let from = palette[index % palette.len()].0;
+    let to = palette[(index + 1) % palette.len()].0;
+    Color(std::array::from_fn(|i| {
+        let (from, to) = (f64::from(from[i]), f64::from(to[i]));
+        (from + (to - from) * fraction).round() as u8
+    }))
 }
 
 fn path(points: &[delaunator::Point]) -> String {
@@ -307,6 +320,16 @@ mod tests {
             // Antialiasing rounds a few edge pixels differently in each band.
             assert!(difference <= 24, "border {border_width}: {difference}");
         }
+    }
+
+    #[test]
+    fn blends_neighboring_palette_colors() {
+        let palette = [Color([0, 0, 0]), Color([100, 200, 50])];
+        assert_eq!(blend(&palette, 0.0), palette[0]);
+        assert_eq!(blend(&palette, 0.5), Color([50, 100, 25]));
+        assert_eq!(blend(&palette, 1.0), palette[1]);
+        assert_eq!(blend(&palette, 1.5), Color([50, 100, 25]));
+        assert_eq!(blend(&palette, 2.0), palette[0]);
     }
 
     #[test]

@@ -89,6 +89,10 @@ pub struct Config {
     #[arg(long, value_name = "FILE", conflicts_with = "palette")]
     pub palette_file: Option<PathBuf>,
 
+    /// How cells get their colors
+    #[arg(long, value_enum, default_value_t = ColorBy::Random)]
+    pub color_by: ColorBy,
+
     /// Border width in pixels; 0 draws no borders
     #[arg(long, default_value_t = 2.0)]
     pub border_width: f64,
@@ -116,6 +120,18 @@ pub enum Wrap {
     Horizontal,
     /// Both pairs of edges join
     Torus,
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorBy {
+    /// Random colors that differ between neighbors
+    Random,
+    /// Gradient through the palette from left to right
+    LeftRight,
+    /// Gradient through the palette from top to bottom
+    TopBottom,
+    /// Gradient through the palette from the smallest to the largest cell
+    Size,
 }
 
 impl Wrap {
@@ -326,6 +342,11 @@ impl Config {
             let colors: Vec<String> = self.palette.iter().map(Color::to_string).collect();
             args.extend(["--palette".into(), colors.join(",")]);
         }
+        // Later additions only appear when used, to keep the command short.
+        if self.color_by != ColorBy::Random {
+            let name = self.color_by.to_possible_value().unwrap();
+            args.extend(["--color-by".into(), name.get_name().into()]);
+        }
         args.extend(["--border-width".into(), self.border_width.to_string()]);
         args.extend(["--border-color".into(), self.border_color.to_string()]);
         for sweep in &self.sweep {
@@ -496,6 +517,7 @@ mod tests {
             palette: vec![Color([1, 2, 3]), Color([255, 0, 170])],
             palette_name: None,
             palette_file: None,
+            color_by: ColorBy::Size,
             border_width: 0.75,
             border_color: Color([9, 8, 7]),
             sweep: vec![
@@ -543,6 +565,7 @@ mod tests {
             "--palette-name nonsense",
             "--palette-name coral-reef --palette '#fff'",
             "--palette-name coral-reef --palette-file a.toml",
+            "--color-by nonsense",
             "--sweep seed=1:4",
             "--sweep seed=1:4:0",
             "--sweep seed=1:4:0.5",
