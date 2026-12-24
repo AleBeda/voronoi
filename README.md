@@ -3,6 +3,26 @@
 Generates Voronoi tessellation images on macOS, from the command line or a UI.
 The same seed and parameters always give the same image.
 
+| | |
+| --- | --- |
+| ![stained-glass](docs/stained-glass.png) | ![dusk](docs/dusk.png) |
+| ![pebbles](docs/pebbles.png) | ![honeycomb](docs/honeycomb.png) |
+
+![Cells becoming more even](docs/morph.gif)
+
+<details>
+<summary>Commands for these images</summary>
+
+```sh
+voronoi --density 500 --palette-name stained-glass --border-width 4 --width 600 --height 400 -o stained-glass.png
+voronoi --density 3000 --palette-name desert-dusk --color-by left-right --border-width 1 --width 600 --height 400 -o dusk.png
+voronoi --density 700 --palette-name terrazzo --border-width 5 --corner-radius 10 --wrap torus --width 600 --height 400 -o pebbles.png
+voronoi --density 1500 --palette-name mediterranean --color-by size --evenness 8 --width 600 --height 400 -o honeycomb.png
+voronoi --density 500 --palette-name coral-reef --sweep evenness=0:4:0.1 --frame-time 0.08 --width 480 --height 320 -o morph.gif
+```
+
+</details>
+
 ## Install
 
 With [Rust](https://rustup.rs) installed, run this in the project folder:
@@ -12,6 +32,8 @@ cargo install --path . --locked
 ```
 
 ## UI
+
+![The voronoi window](docs/ui.png)
 
 Run `voronoi` without arguments. The command pane at the bottom always shows
 the terminal command for the current settings. Copy it to reproduce the images
