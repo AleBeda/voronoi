@@ -1,0 +1,45 @@
+name: Release
+
+# Pushing a tag such as v0.1.0 builds the app and creates a draft release.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  NAME: voronoi-macos-universal
+
+jobs:
+  release:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that the tag matches the version in Cargo.toml
+        run: test "$GITHUB_REF_NAME" = "v$(cargo pkgid | sed 's/.*[#@]//')"
+      - run: rustup toolchain install stable --profile minimal
+      - run: rustup default stable
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: cargo test --locked
+      - name: Build for Apple silicon and Intel
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
+          mkdir "$NAME"
+          lipo -create -output "$NAME/voronoi" \
+            target/aarch64-apple-darwin/release/voronoi \
+            target/x86_64-apple-darwin/release/voronoi
+          codesign --force --sign - "$NAME/voronoi"
+          "$NAME/voronoi" --version
+      - name: Package
+        run: |
+          cp -R README.md LICENSE-MIT LICENSE-APACHE palettes "$NAME"
+          tar -czf "$NAME.tar.gz" "$NAME"
+          shasum -a 256 "$NAME.tar.gz" > "$NAME.tar.gz.sha256"
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes \
+            --title "$GITHUB_REF_NAME" "$NAME.tar.gz" "$NAME.tar.gz.sha256"

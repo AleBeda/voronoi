@@ -1,5 +1,7 @@
 # voronoi
 
+[![CI](https://github.com/AleBeda/voronoi/actions/workflows/ci.yml/badge.svg)](https://github.com/AleBeda/voronoi/actions/workflows/ci.yml)
+
 A macOS app that generates Voronoi tessellation images: mosaics of cells, each
 covering the area closest to one random point. Use it from a window or from the
 command line. Both do the same things, and the window always shows the command
@@ -46,7 +48,35 @@ voronoi --density 500 --palette-name coral-reef --sweep evenness=0:4:0.1 --frame
 
 ## Install
 
-You need macOS and a current stable version of [Rust](https://rustup.rs).
+### Download
+
+The download works on both Apple silicon and Intel Macs. In a terminal, run:
+
+```sh
+curl -fLO https://github.com/AleBeda/voronoi/releases/latest/download/voronoi-macos-universal.tar.gz
+tar -xzf voronoi-macos-universal.tar.gz
+./voronoi-macos-universal/voronoi
+```
+
+To run it as `voronoi` from any folder, move it to a folder in your `PATH`:
+
+```sh
+sudo mkdir -p /usr/local/bin
+sudo mv voronoi-macos-universal/voronoi /usr/local/bin/
+```
+
+The app is not notarized by Apple, so macOS blocks it if you download it with a
+browser. If you trust it, allow it with this command, or use `curl` as above:
+
+```sh
+xattr -d com.apple.quarantine voronoi-macos-universal/voronoi
+```
+
+All versions are on the [releases page](https://github.com/AleBeda/voronoi/releases).
+
+### Build from source
+
+You need a current stable version of [Rust](https://rustup.rs).
 
 ```sh
 git clone https://github.com/AleBeda/voronoi.git
@@ -252,8 +282,9 @@ High evenness takes longer, because it repeats the calculation up to 50 times.
 
 ## Troubleshooting
 
-- **`command not found: voronoi`:** add `~/.cargo/bin` to your `PATH`, or open a
-  new terminal window after installing Rust.
+- **`command not found: voronoi`:** if you built it from source, add
+  `~/.cargo/bin` to your `PATH`, or open a new terminal window after installing
+  Rust. If you downloaded it, move it to a folder in your `PATH`.
 - **Neighboring cells have the same color:** add colors to the palette. Three or
   fewer are usually not enough.
 - **Borders disappear between dark cells:** choose a lighter border color.
@@ -267,6 +298,9 @@ cargo run --release              # open the window
 cargo test                       # run the tests
 cargo clippy --all-targets       # check the code
 ```
+
+To make a release, set the version in `Cargo.toml`, then push a tag with the same
+version, such as `v0.1.0`. GitHub builds the app and creates a draft release.
 
 | File | Content |
 | --- | --- |
