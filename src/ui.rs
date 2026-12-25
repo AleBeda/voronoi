@@ -2,8 +2,8 @@
 //! controls and the command pane both edit it and follow it.
 
 use crate::config::{
-    Color, ColorBy, Config, MAX_BORDER, MAX_EVENNESS, MAX_SIDE, PALETTES, Param, PointId, Position,
-    Sweep, Wrap,
+    Color, ColorBy, Config, DEFAULT_PALETTE, MAX_BORDER, MAX_EVENNESS, MAX_SIDE, PALETTES, Param,
+    PointId, Position, Sweep, Wrap,
 };
 use crate::render::{self, Image, Raster};
 use crate::voronoi::edit_points;
@@ -68,6 +68,14 @@ struct App {
     chosen: Receiver<(FileUse, PathBuf)>,
 }
 
+/// The default settings, with the name of their palette.
+fn initial_config() -> Config {
+    Config {
+        palette_name: Some(DEFAULT_PALETTE.into()),
+        ..Config::default()
+    }
+}
+
 /// A finished picture for the window.
 struct Preview {
     config: Config,
@@ -111,7 +119,7 @@ impl App {
         let (chosen_sender, chosen) = channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || draw_previews(&incoming, &outgoing, &ctx));
-        let config = Config::default();
+        let config = initial_config();
         let history = History {
             undo: Vec::new(),
             redo: Vec::new(),
@@ -119,7 +127,7 @@ impl App {
             latest: config.clone(),
             changed: Instant::now(),
         };
-        App {
+        let mut app = App {
             command: config.to_command(),
             config,
             command_error: None,
@@ -140,7 +148,9 @@ impl App {
             history,
             chosen_sender,
             chosen,
-        }
+        };
+        app.load_palette();
+        app
     }
 
     fn command_pane(&mut self, ui: &mut egui::Ui) {
@@ -1196,7 +1206,7 @@ mod tests {
         assert_eq!(harness.state().history.undo.len(), 1);
         harness.get_by_label("Undo").click();
         harness.run_steps(3);
-        assert_eq!(harness.state().config, Config::default());
+        assert_eq!(harness.state().config, initial_config());
     }
 
     /// Press the mouse at one place of the picture and release it at another,
@@ -1241,7 +1251,7 @@ mod tests {
 
         // A plain click changes nothing.
         mouse(&mut harness, [0.5, 0.5], [0.5, 0.5], Modifiers::NONE);
-        assert_eq!(harness.state().config, Config::default());
+        assert_eq!(harness.state().config, initial_config());
 
         mouse(&mut harness, [0.25, 0.5], [0.25, 0.5], Modifiers::SHIFT);
         let added = harness.state().config.add_points[0];
@@ -1272,8 +1282,8 @@ mod tests {
         assert_eq!(count(&harness), 96);
         harness.get_by_label("Reset points").click();
         harness.run_steps(3);
-        assert_eq!(harness.state().config, Config::default());
-        assert_eq!(harness.state().command, Config::default().to_command());
+        assert_eq!(harness.state().config, initial_config());
+        assert_eq!(harness.state().command, initial_config().to_command());
     }
 
     #[test]

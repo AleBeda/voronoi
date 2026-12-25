@@ -164,7 +164,7 @@ It understands the usual terminal keys:
 | `--move-points` | Points moved by hand, as `N:X:Y` | |
 | `--add-points` | Extra points, as `X:Y` | |
 | `--delete-points` | Numbers of the points to leave out | |
-| `--palette` | Comma-separated colors | 6 colors |
+| `--palette` | Comma-separated colors | those of `desert-lagoon` |
 | `--palette-name` | Built-in palette | |
 | `--palette-file` | TOML file with colors | |
 | `--color-by` | `random`, `left-right`, `top-bottom`, `size` | `random` |
@@ -214,10 +214,20 @@ The built-in palettes, which are also in the `palettes` folder as files:
 | | |
 | --- | --- |
 | ![autumn-forest](docs/palettes/autumn-forest.png)<br>`autumn-forest` | ![coral-reef](docs/palettes/coral-reef.png)<br>`coral-reef` |
-| ![desert-dusk](docs/palettes/desert-dusk.png)<br>`desert-dusk` | ![mediterranean](docs/palettes/mediterranean.png)<br>`mediterranean` |
-| ![moonlit-ink](docs/palettes/moonlit-ink.png)<br>`moonlit-ink` | ![neon-arcade](docs/palettes/neon-arcade.png)<br>`neon-arcade` |
-| ![nordic-winter](docs/palettes/nordic-winter.png)<br>`nordic-winter` | ![spring-meadow](docs/palettes/spring-meadow.png)<br>`spring-meadow` |
-| ![stained-glass](docs/palettes/stained-glass.png)<br>`stained-glass` | ![terrazzo](docs/palettes/terrazzo.png)<br>`terrazzo` |
+| ![desert-dusk](docs/palettes/desert-dusk.png)<br>`desert-dusk` | ![desert-lagoon](docs/palettes/desert-lagoon.png)<br>`desert-lagoon` |
+| ![mediterranean](docs/palettes/mediterranean.png)<br>`mediterranean` | ![moonlit-ink](docs/palettes/moonlit-ink.png)<br>`moonlit-ink` |
+| ![neon-arcade](docs/palettes/neon-arcade.png)<br>`neon-arcade` | ![nordic-winter](docs/palettes/nordic-winter.png)<br>`nordic-winter` |
+| ![spring-meadow](docs/palettes/spring-meadow.png)<br>`spring-meadow` | ![stained-glass](docs/palettes/stained-glass.png)<br>`stained-glass` |
+| ![terrazzo](docs/palettes/terrazzo.png)<br>`terrazzo` |  |
+
+`desert-lagoon` has the default colors. The palettes ending in `-dozen` have 12
+colors instead of 6:
+
+| | |
+| --- | --- |
+| ![candy-dozen](docs/palettes/candy-dozen.png)<br>`candy-dozen` | ![garden-dozen](docs/palettes/garden-dozen.png)<br>`garden-dozen` |
+| ![mineral-dozen](docs/palettes/mineral-dozen.png)<br>`mineral-dozen` | ![ocean-dozen](docs/palettes/ocean-dozen.png)<br>`ocean-dozen` |
+| ![rainbow-dozen](docs/palettes/rainbow-dozen.png)<br>`rainbow-dozen` | ![spice-dozen](docs/palettes/spice-dozen.png)<br>`spice-dozen` |
 
 In the window, choose a palette from the list or click **Load TOML file…**.
 **Edit colors here** copies the current colors so that you can change them. It

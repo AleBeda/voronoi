@@ -14,14 +14,22 @@ const MAX_POINTS: f64 = 5_000_000.0;
 /// Largest integer range that `f64` represents exactly.
 const MAX_SWEEP_INT: f64 = 9_007_199_254_740_992.0;
 
-/// Built-in palettes: names and palette file contents.
-pub const PALETTES: [(&str, &str); 10] = [
+/// The built-in palette with the default colors.
+pub const DEFAULT_PALETTE: &str = "desert-lagoon";
+
+/// Built-in palettes: names and palette file contents. Those with 12 colors
+/// come last.
+pub const PALETTES: [(&str, &str); 17] = [
     (
         "autumn-forest",
         include_str!("../palettes/autumn-forest.toml"),
     ),
     ("coral-reef", include_str!("../palettes/coral-reef.toml")),
     ("desert-dusk", include_str!("../palettes/desert-dusk.toml")),
+    (
+        "desert-lagoon",
+        include_str!("../palettes/desert-lagoon.toml"),
+    ),
     (
         "mediterranean",
         include_str!("../palettes/mediterranean.toml"),
@@ -41,6 +49,21 @@ pub const PALETTES: [(&str, &str); 10] = [
         include_str!("../palettes/stained-glass.toml"),
     ),
     ("terrazzo", include_str!("../palettes/terrazzo.toml")),
+    ("candy-dozen", include_str!("../palettes/candy-dozen.toml")),
+    (
+        "garden-dozen",
+        include_str!("../palettes/garden-dozen.toml"),
+    ),
+    (
+        "mineral-dozen",
+        include_str!("../palettes/mineral-dozen.toml"),
+    ),
+    ("ocean-dozen", include_str!("../palettes/ocean-dozen.toml")),
+    (
+        "rainbow-dozen",
+        include_str!("../palettes/rainbow-dozen.toml"),
+    ),
+    ("spice-dozen", include_str!("../palettes/spice-dozen.toml")),
 ];
 
 /// Generate deterministic Voronoi tessellation images.
@@ -825,7 +848,12 @@ mod tests {
                 palette_name: Some(name.into()),
                 ..Config::default()
             };
-            assert_eq!(config.colors().unwrap().len(), 6, "{name}");
+            let colors = config.colors().unwrap();
+            let expected = if name.ends_with("-dozen") { 12 } else { 6 };
+            assert_eq!(colors.len(), expected, "{name}");
+            if name == DEFAULT_PALETTE {
+                assert_eq!(colors, Config::default().palette);
+            }
         }
     }
 
