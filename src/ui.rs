@@ -2,9 +2,12 @@
 //! controls and the command pane both edit it and follow it.
 
 use crate::config::{
-    Color, ColorBy, Config, MAX_BORDER, MAX_EVENNESS, MAX_SIDE, PALETTES, Param, Sweep, Wrap,
+    Color, ColorBy, Config, MAX_BORDER, MAX_EVENNESS, MAX_SIDE, PALETTES, Param, PointId, Position,
+    Sweep, Wrap,
 };
 use crate::render::{self, Image, Raster};
+use crate::voronoi::edit_points;
+use delaunator::Point;
 use eframe::egui::{self, Color32, RichText};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -13,6 +16,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const MAX_PREVIEW_SIDE: u32 = 2048;
+/// Beyond this, points would cover the picture and slow down the window.
+const MAX_SHOWN_POINTS: usize = 20_000;
 const TERMINAL_BACKGROUND: Color32 = Color32::from_rgb(18, 18, 18);
 const TERMINAL_TEXT: Color32 = Color32::from_rgb(140, 230, 140);
 
@@ -40,10 +45,15 @@ struct App {
     loaded_colors: Vec<Color>,
 
     requests: Sender<Config>,
-    previews: Receiver<Result<Raster, String>>,
+    previews: Receiver<Result<Preview, String>>,
     requested: Option<Config>,
     drawing: bool,
     texture: Option<egui::TextureHandle>,
+    /// The settings of the picture shown, and its points before edits by hand.
+    drawn_points: Option<(Config, Vec<Point>)>,
+    show_points: bool,
+    /// The point being dragged, and its distance from the mouse on the canvas.
+    dragged: Option<(PointId, [f64; 2])>,
     preview_error: Option<String>,
 
     sweep_index: u64,
@@ -56,6 +66,13 @@ struct App {
     /// Files chosen in dialogs, which stay open across many frames.
     chosen_sender: Sender<(FileUse, PathBuf)>,
     chosen: Receiver<(FileUse, PathBuf)>,
+}
+
+/// A finished picture for the window.
+struct Preview {
+    config: Config,
+    raster: Raster,
+    unedited_points: Vec<Point>,
 }
 
 /// Settings to return to with Undo and Redo.
@@ -112,6 +129,9 @@ impl App {
             requested: None,
             drawing: false,
             texture: None,
+            drawn_points: None,
+            show_points: false,
+            dragged: None,
             preview_error: None,
             sweep_index: 0,
             playing: false,
@@ -154,7 +174,11 @@ impl App {
             // The pane is dark in light mode too, so its cursor must be bright.
             *ui.visuals_mut() = egui::Visuals::dark();
             ui.visuals_mut().text_cursor.stroke = egui::Stroke::new(2.0, Color32::WHITE);
-            ui.add(edit).labelled_by(label.inner)
+            // Many edited points make a long command.
+            egui::ScrollArea::vertical()
+                .max_height(130.0)
+                .show(ui, |ui| ui.add(edit).labelled_by(label.inner))
+                .inner
         });
         if response.inner.changed() {
             match Config::from_command(&self.command) {
@@ -247,6 +271,17 @@ impl App {
                 .add_enabled(can_redo, egui::Button::new("Redo"))
                 .on_hover_text("Shift+Cmd+Z")
                 .clicked();
+            let reset = egui::Button::new("Reset points");
+            if ui
+                .add_enabled(self.config.has_point_edits(), reset)
+                .on_hover_text("Undo all moved, added and deleted points")
+                .clicked()
+            {
+                self.config.move_points.clear();
+                self.config.add_points.clear();
+                self.config.delete_points.clear();
+                self.update_command();
+            }
         });
         if undo || redo {
             self.finish_change();
@@ -392,9 +427,14 @@ impl App {
         self.output_controls(ui);
 
         if self.config != before {
-            self.command = self.config.to_command();
-            self.command_error = self.config.validate().err();
+            self.update_command();
         }
+    }
+
+    /// Make the command follow a change of `config`.
+    fn update_command(&mut self) {
+        self.command = self.config.to_command();
+        self.command_error = self.config.validate().err();
     }
 
     fn palette_controls(&mut self, ui: &mut egui::Ui) {
@@ -658,11 +698,13 @@ impl App {
         while let Ok(result) = self.previews.try_recv() {
             self.drawing = false;
             match result {
-                Ok(Raster { width, height, rgb }) => {
+                Ok(preview) => {
+                    let Raster { width, height, rgb } = preview.raster;
                     let size = [width as usize, height as usize];
                     let image = egui::ColorImage::from_rgb(size, &rgb);
                     self.texture =
                         Some(ctx.load_texture("preview", image, egui::TextureOptions::LINEAR));
+                    self.drawn_points = Some((preview.config, preview.unedited_points));
                     self.preview_error = None;
                 }
                 Err(error) => self.preview_error = Some(error),
@@ -734,11 +776,151 @@ impl App {
         if let Some(error) = &self.preview_error {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
-        if let Some(texture) = &self.texture {
-            ui.centered_and_justified(|ui| {
-                ui.add(egui::Image::new(texture).max_size(ui.available_size()));
-            });
+        egui::Panel::bottom("hints")
+            .show_separator_line(false)
+            .show(ui, |ui| self.canvas_hints(ui));
+        self.canvas(ui);
+    }
+
+    /// The points of the picture shown, or `None` while they are being redrawn
+    /// after a change that affects them all.
+    fn current_points(&self) -> Option<(Config, Vec<(PointId, Point)>)> {
+        let (drawn, unedited) = self.drawn_points.as_ref()?;
+        self.config.validate().ok()?;
+        let image = self.config.image(self.sweep_index);
+        let points = image
+            .same_unedited_points(drawn)
+            .then(|| edit_points(&image, unedited))?;
+        Some((image, points))
+    }
+
+    fn canvas_hints(&self, ui: &mut egui::Ui) {
+        let count = self.drawn_points.as_ref().map_or(0, |(_, p)| p.len());
+        let show = match self.show_points {
+            true if count > MAX_SHOWN_POINTS => "P: hide points (too many to show)",
+            true => "P: hide points",
+            false => "P: show points",
+        };
+        let text = format!(
+            "Drag: move a point   ·   Shift+click: add a point   ·   \
+             Option+click: delete the closest point   ·   {show}"
+        );
+        ui.vertical_centered(|ui| ui.label(RichText::new(text).size(11.5).weak()));
+    }
+
+    /// The picture, whose points can be edited with the mouse.
+    fn canvas(&mut self, ui: &mut egui::Ui) {
+        let Some(texture) = &self.texture else {
+            return;
+        };
+        let area = ui.available_rect_before_wrap();
+        let size = texture.resolution_vec2();
+        let size = size * (area.width() / size.x).min(area.height() / size.y);
+        let rect = egui::Rect::from_center_size(area.center(), size);
+        egui::Image::new(texture).paint_at(ui, rect);
+        let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, "Preview"));
+        if !ui.ctx().text_edit_focused()
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::P))
+        {
+            self.show_points = !self.show_points;
         }
+        if !response.dragged() && !response.drag_stopped() {
+            self.dragged = None;
+        }
+
+        let Some((image, points)) = self.current_points() else {
+            return;
+        };
+        let canvas = [f64::from(image.width), f64::from(image.height)];
+        let to_canvas = |pos: egui::Pos2| {
+            let part = (pos - rect.min) / rect.size();
+            [f64::from(part.x) * canvas[0], f64::from(part.y) * canvas[1]]
+        };
+        let before = self.config.clone();
+        if response.drag_started()
+            && let Some(start) = ui.input(|input| input.pointer.press_origin())
+        {
+            let start = to_canvas(start);
+            self.dragged = closest_point(&points, start, &image)
+                .map(|(id, point)| (*id, [point.x - start[0], point.y - start[1]]));
+        }
+        let mouse = response.interact_pointer_pos().map(to_canvas);
+        if let (Some((id, offset)), Some(mouse)) = (self.dragged, mouse) {
+            let target = [mouse[0] + offset[0], mouse[1] + offset[1]];
+            self.config.move_point(id, position(target, &image));
+        } else if let (true, Some(mouse)) = (response.clicked(), mouse) {
+            let modifiers = ui.input(|input| input.modifiers);
+            if modifiers.shift_only() {
+                self.config.add_points.push(position(mouse, &image));
+            } else if modifiers.alt
+                && points.len() > 1
+                && let Some((id, _)) = closest_point(&points, mouse, &image)
+            {
+                self.config.delete_point(*id);
+            }
+        }
+        if self.config != before {
+            self.update_command();
+            // The change is drawn and recorded for Undo in the next frame.
+            ui.ctx().request_repaint();
+        }
+
+        if (self.show_points || self.dragged.is_some()) && points.len() <= MAX_SHOWN_POINTS {
+            let spacing = (rect.area() / points.len() as f32).sqrt();
+            let radius = (spacing * 0.12).clamp(1.0, 3.5);
+            let painter = ui.painter_at(rect);
+            for (id, point) in self.current_points().map_or(points, |(_, points)| points) {
+                let part = egui::vec2((point.x / canvas[0]) as f32, (point.y / canvas[1]) as f32);
+                let center = rect.min + part * rect.size();
+                let active = self.dragged.is_some_and(|(dragged, _)| dragged == id);
+                let radius = if active { radius + 2.0 } else { radius };
+                // Two tones stand out from any cell color.
+                painter.circle_filled(center, radius + 1.5, Color32::BLACK);
+                painter.circle_filled(center, radius, Color32::WHITE);
+            }
+        }
+    }
+}
+
+/// The point whose cell contains a place on the canvas.
+fn closest_point<'a>(
+    points: &'a [(PointId, Point)],
+    [x, y]: [f64; 2],
+    image: &Config,
+) -> Option<&'a (PointId, Point)> {
+    let distance = |from: f64, to: f64, side: u32, wrapped: bool| {
+        let direct = (from - to).abs();
+        if wrapped {
+            direct.min(f64::from(side) - direct)
+        } else {
+            direct
+        }
+    };
+    let squared = |point: &Point| {
+        distance(point.x, x, image.width, image.wrap.x()).powi(2)
+            + distance(point.y, y, image.height, image.wrap.y()).powi(2)
+    };
+    points
+        .iter()
+        .min_by(|(_, a), (_, b)| squared(a).total_cmp(&squared(b)))
+}
+
+/// Keep a place on the canvas, crossing wrapped edges to the other side.
+fn position([x, y]: [f64; 2], image: &Config) -> Position {
+    let keep = |v: f64, side: u32, wrapped: bool| {
+        let side = f64::from(side);
+        let v = if wrapped {
+            v.rem_euclid(side)
+        } else {
+            v.clamp(0.0, side)
+        };
+        // Short numbers keep the command readable.
+        (v * 100.0).round() / 100.0
+    };
+    Position {
+        x: keep(x, image.width, image.wrap.x()),
+        y: keep(y, image.height, image.wrap.y()),
     }
 }
 
@@ -812,16 +994,21 @@ fn open_dialog<F>(
 /// Draw the most recent request, skipping any that are already outdated.
 fn draw_previews(
     requests: &Receiver<Config>,
-    results: &Sender<Result<Raster, String>>,
+    results: &Sender<Result<Preview, String>>,
     ctx: &egui::Context,
 ) {
     while let Ok(mut config) = requests.recv() {
         while let Ok(newer) = requests.try_recv() {
             config = newer;
         }
-        let result = config
-            .colors()
-            .and_then(|colors| Image::new(&config, &colors).rasterize(MAX_PREVIEW_SIDE));
+        let result = config.colors().and_then(|colors| {
+            let image = Image::new(&config, &colors);
+            Ok(Preview {
+                raster: image.rasterize(MAX_PREVIEW_SIDE)?,
+                unedited_points: image.unedited_points,
+                config,
+            })
+        });
         if results.send(result).is_err() {
             return;
         }
@@ -1012,6 +1199,111 @@ mod tests {
         assert_eq!(harness.state().config, Config::default());
     }
 
+    /// Press the mouse at one place of the picture and release it at another,
+    /// both given as fractions of its size.
+    fn mouse(harness: &mut Harness<App>, from: [f32; 2], to: [f32; 2], modifiers: egui::Modifiers) {
+        let rect = harness.get_by_label("Preview").rect();
+        let [from, to] = [from, to].map(|[x, y]| rect.lerp_inside(egui::vec2(x, y)));
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        harness.event(egui::Event::ModifiersChanged(modifiers));
+        harness.event(egui::Event::PointerMoved(from));
+        harness.event(button(from, true));
+        harness.run_steps(1);
+        if from != to {
+            for part in [0.5, 1.0] {
+                harness.event(egui::Event::PointerMoved(from.lerp(to, part)));
+                harness.run_steps(1);
+                assert!(harness.state().dragged.is_some());
+            }
+        }
+        harness.event(button(to, false));
+        harness.run_steps(1);
+        harness.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+        harness.run_steps(3);
+        assert!(harness.state().dragged.is_none());
+        let app = harness.state();
+        assert_eq!(app.command, app.config.to_command());
+        assert_eq!(Config::from_command(&app.command), Ok(app.config.clone()));
+    }
+
+    #[test]
+    fn edits_points_with_the_mouse() {
+        use egui::Modifiers;
+        let mut harness = harness();
+        wait_for_preview(&mut harness);
+        let count = |harness: &Harness<App>| harness.state().current_points().unwrap().1.len();
+        assert_eq!(count(&harness), 96);
+
+        // A plain click changes nothing.
+        mouse(&mut harness, [0.5, 0.5], [0.5, 0.5], Modifiers::NONE);
+        assert_eq!(harness.state().config, Config::default());
+
+        mouse(&mut harness, [0.25, 0.5], [0.25, 0.5], Modifiers::SHIFT);
+        let added = harness.state().config.add_points[0];
+        assert!((added.x - 300.0).abs() < 1.0 && (added.y - 400.0).abs() < 1.0);
+        assert_eq!(count(&harness), 97);
+
+        // Dragging from beside a point moves it by the same distance.
+        mouse(&mut harness, [0.252, 0.5], [0.352, 0.75], Modifiers::NONE);
+        let moved = harness.state().config.add_points[0];
+        assert!((moved.x - added.x - 120.0).abs() < 1.0);
+        assert!((moved.y - added.y - 200.0).abs() < 1.0);
+
+        // A random point, which cannot leave the canvas.
+        mouse(&mut harness, [0.8, 0.2], [1.2, 0.2], Modifiers::NONE);
+        assert_eq!(harness.state().config.move_points.len(), 1);
+        assert_eq!(harness.state().config.move_points[0].to.x, 1200.0);
+
+        mouse(&mut harness, [0.35, 0.75], [0.35, 0.75], Modifiers::ALT);
+        assert!(harness.state().config.add_points.is_empty());
+        mouse(&mut harness, [0.6, 0.6], [0.6, 0.6], Modifiers::ALT);
+        assert_eq!(harness.state().config.delete_points.len(), 1);
+        assert_eq!(count(&harness), 95);
+
+        // Each edit is one step.
+        assert_eq!(harness.state().history.undo.len(), 5);
+        harness.get_by_label("Undo").click();
+        harness.run_steps(3);
+        assert_eq!(count(&harness), 96);
+        harness.get_by_label("Reset points").click();
+        harness.run_steps(3);
+        assert_eq!(harness.state().config, Config::default());
+        assert_eq!(harness.state().command, Config::default().to_command());
+    }
+
+    #[test]
+    fn dragging_crosses_wrapped_edges() {
+        let mut harness = harness();
+        harness.state_mut().config.wrap = Wrap::Vertical;
+        harness.run_steps(1);
+        wait_for_preview(&mut harness);
+        mouse(&mut harness, [0.9, 0.5], [1.1, 0.5], egui::Modifiers::NONE);
+        let to = harness.state().config.move_points[0].to;
+        assert!(to.x < 400.0, "{to}");
+    }
+
+    #[test]
+    fn p_shows_the_points() {
+        let mut harness = harness();
+        wait_for_preview(&mut harness);
+        harness.key_press(egui::Key::P);
+        harness.run_steps(2);
+        assert!(harness.state().show_points);
+        harness.key_press(egui::Key::P);
+        harness.run_steps(2);
+        assert!(!harness.state().show_points);
+        // While typing, it is just a letter.
+        type_command(&mut harness, "voronoi --wra");
+        harness.key_press(egui::Key::P);
+        harness.run_steps(2);
+        assert!(!harness.state().show_points);
+    }
+
     #[test]
     fn palette_picker() {
         let mut harness = harness();
@@ -1186,6 +1478,7 @@ mod tests {
             "voronoi --density 150 --wrap torus --seed 7 --evenness 1.5 --palette-name coral-reef --border-width 6 --border-color '#22303c' --corner-radius 10 --sweep evenness=0:4:0.1 --frame-time 0.05 -o morph.gif -o still.png",
         );
         wait_for_preview(&mut harness);
+        harness.state_mut().show_points = true;
         harness.ctx.set_theme(egui::Theme::Light);
         harness.run_steps(2);
         // Moving the cursor restarts its blinking, so that it is visible.

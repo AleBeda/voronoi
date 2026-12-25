@@ -1,6 +1,6 @@
 //! Voronoi geometry and cell coloring.
 
-use crate::config::{ColorBy, Config, Wrap};
+use crate::config::{ColorBy, Config, PointId, Position, Wrap};
 use delaunator::{EMPTY, Point, next_halfedge, triangulate};
 use rand_chacha::ChaCha8Rng;
 use rand_chacha::rand_core::{Rng, SeedableRng};
@@ -26,6 +26,8 @@ pub struct Diagram {
     /// Color of each cell as a position in the palette. Fractions lie between a
     /// color and the next, where the first color follows the last.
     pub colors: Vec<f64>,
+    /// The points before any edits by hand; see `edit_points`.
+    pub unedited_points: Vec<Point>,
 }
 
 /// The visible part of a rounded cell: a polygon with an outline of the cell's
@@ -47,9 +49,11 @@ pub struct Piece {
 /// Build the diagram, using `color_count` distinct colors.
 pub fn generate(config: &Config, color_count: usize) -> Diagram {
     let size = [f64::from(config.width), f64::from(config.height)];
-    let count = config.point_count();
     let random_sites = random_sites(config);
-    let sites = relax(random_sites.clone(), size, config.wrap, config.evenness);
+    let unedited_points = relax(random_sites.clone(), size, config.wrap, config.evenness);
+    let (ids, sites): (Vec<PointId>, Vec<Point>) =
+        edit_points(config, &unedited_points).into_iter().unzip();
+    let count = sites.len();
 
     // Extend past the canvas so that borders just outside still show their
     // inner half. Wrapped copies only reach half a canvas away.
@@ -67,21 +71,27 @@ pub fn generate(config: &Config, color_count: usize) -> Diagram {
 
     let colors = match config.color_by {
         ColorBy::Random => {
-            // Start from the colors without relaxation, so that cells keep them
-            // as evenness changes, except where that makes neighbors equal.
+            // Start from the colors without relaxation or edits, so that cells
+            // keep them, except where that makes neighbors equal.
+            let neighbors = |sites: &[Point]| adjacency(&visible_pieces(sites), sites.len());
+            let edited_neighbors = adjacency(&pieces, count);
+            let edited = config.has_point_edits();
+            let unedited = edited.then(|| neighbors(&unedited_points));
+            let unedited_neighbors = unedited.as_ref().unwrap_or(&edited_neighbors);
             let mut colors = if config.evenness > 0.0 {
-                let pieces = visible_pieces(&random_sites);
-                random_colors(&adjacency(&pieces, count), color_count, config.seed)
+                let mut colors = random_colors(&neighbors(&random_sites), color_count, config.seed);
+                separate_colors(unedited_neighbors, &mut colors, color_count, config.seed);
+                colors
             } else {
-                random_colors(&adjacency(&pieces, count), color_count, config.seed)
+                random_colors(unedited_neighbors, color_count, config.seed)
             };
-            if config.evenness > 0.0 {
-                separate_colors(
-                    &adjacency(&pieces, count),
-                    &mut colors,
-                    color_count,
-                    config.seed,
-                );
+            if edited {
+                let color = |id: &PointId| match *id {
+                    PointId::Random(i) => colors[i],
+                    PointId::Added(i) => i % color_count,
+                };
+                colors = ids.iter().map(color).collect();
+                separate_colors(&edited_neighbors, &mut colors, color_count, config.seed);
             }
             colors.into_iter().map(|color| color as f64).collect()
         }
@@ -115,7 +125,50 @@ pub fn generate(config: &Config, color_count: usize) -> Diagram {
         pieces,
         pebbles,
         colors,
+        unedited_points,
     }
+}
+
+/// Apply the edits by hand to the other points. Edits that do not fit the image,
+/// such as positions outside a smaller canvas, have no effect.
+///
+/// Edited points come last, because later cells give way when colors clash.
+pub fn edit_points(config: &Config, unedited: &[Point]) -> Vec<(PointId, Point)> {
+    let on_canvas = |p: Position| {
+        let inside = (0.0..=f64::from(config.width)).contains(&p.x)
+            && (0.0..=f64::from(config.height)).contains(&p.y);
+        inside.then_some(Point { x: p.x, y: p.y })
+    };
+    let mut kept: Vec<Option<Point>> = unedited.iter().cloned().map(Some).collect();
+    for &index in &config.delete_points {
+        if let Some(point) = kept.get_mut(index) {
+            *point = None;
+        }
+    }
+    let mut edited = Vec::new();
+    // If a point is moved twice, the last move counts.
+    for movement in config.move_points.iter().rev() {
+        if let (Some(to), Some(point)) = (on_canvas(movement.to), kept.get_mut(movement.index))
+            && point.take().is_some()
+        {
+            edited.push((PointId::Random(movement.index), to));
+        }
+    }
+    edited.reverse();
+    for (i, &position) in config.add_points.iter().enumerate() {
+        edited.extend(on_canvas(position).map(|point| (PointId::Added(i), point)));
+    }
+    let mut points: Vec<(PointId, Point)> = kept
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, point)| Some((PointId::Random(i), point?)))
+        .chain(edited)
+        .collect();
+    // An image needs at least one point.
+    if points.is_empty() {
+        points.push((PointId::Random(0), unedited[0].clone()));
+    }
+    points
 }
 
 /// The random points that the cells belong to.
@@ -965,6 +1018,49 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn edits_points() {
+        let base = config(100, Wrap::Torus, 4);
+        let before = generate(&base, 6);
+        let mut edited = base.clone();
+        let place = |x, y| Position { x, y };
+        edited.add_points = vec![place(50.0, 60.0), place(1e6, 0.0)];
+        edited.move_point(PointId::Random(7), place(10.0, 20.0));
+        edited.move_point(PointId::Random(7), place(30.0, 20.0));
+        edited.move_point(PointId::Random(8), place(-1.0, 20.0));
+        edited.move_point(PointId::Added(0), place(51.0, 60.0));
+        edited.move_point(PointId::Random(9), place(1.0, 1.0));
+        edited.delete_point(PointId::Random(9));
+        // Neither exists.
+        edited.move_point(PointId::Random(5000), place(1.0, 1.0));
+        edited.delete_points.push(6000);
+        assert_eq!(edited.move_points.len(), 3);
+
+        let points = edit_points(&edited, &before.unedited_points);
+        assert_eq!(points.len(), 100);
+        let find = |id| points.iter().find(|p| p.0 == id).map(|p| (p.1.x, p.1.y));
+        let original = &before.unedited_points[8];
+        assert_eq!(find(PointId::Random(7)), Some((30.0, 20.0)));
+        assert_eq!(find(PointId::Random(8)), Some((original.x, original.y)));
+        assert_eq!(find(PointId::Random(9)), None);
+        assert_eq!(find(PointId::Added(0)), Some((51.0, 60.0)));
+        assert_eq!(find(PointId::Added(1)), None);
+
+        // Only a few cells change color, and neighbors still differ.
+        let after = generate(&edited, 6);
+        assert_eq!(conflicts(&after), 0);
+        let recolored = points.iter().zip(&after.colors).filter(
+            |((id, _), color)| matches!(id, PointId::Random(i) if before.colors[*i] != **color),
+        );
+        assert!(recolored.count() <= 8);
+
+        // The last point stays.
+        edited.add_points.clear();
+        edited.delete_points = (0..100).collect();
+        assert_eq!(edit_points(&edited, &before.unedited_points).len(), 1);
+        generate(&edited, 6);
     }
 
     #[test]

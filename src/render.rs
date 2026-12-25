@@ -2,6 +2,7 @@
 
 use crate::config::{Color, ColorBy, Config, Format};
 use crate::voronoi::{self, Pebble, Piece};
+use delaunator::Point;
 use rayon::prelude::*;
 use resvg::{tiny_skia, usvg};
 use std::cmp::Reverse;
@@ -36,6 +37,8 @@ pub struct Image {
     border_color: Color,
     cells: Vec<Fragment>,
     borders: Vec<Fragment>,
+    /// The points before any edits by hand.
+    pub unedited_points: Vec<Point>,
 }
 
 pub struct Raster {
@@ -103,6 +106,7 @@ impl Image {
             border_color: config.border_color,
             cells,
             borders,
+            unedited_points: diagram.unedited_points,
         }
     }
 
@@ -199,7 +203,7 @@ fn blend(palette: &[Color], position: f64) -> Color {
     }))
 }
 
-fn path(points: &[delaunator::Point]) -> String {
+fn path(points: &[Point]) -> String {
     let mut path = String::new();
     for (i, point) in points.iter().enumerate() {
         let command = if i == 0 { 'M' } else { 'L' };
@@ -208,7 +212,7 @@ fn path(points: &[delaunator::Point]) -> String {
     path
 }
 
-fn fragment(points: &[delaunator::Point], stroke_width: f64, text: String) -> Fragment {
+fn fragment(points: &[Point], stroke_width: f64, text: String) -> Fragment {
     let ys = points.iter().map(|p| p.y);
     Fragment {
         top: ys.clone().fold(f64::INFINITY, f64::min) - stroke_width,

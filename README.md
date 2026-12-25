@@ -10,6 +10,7 @@ that reproduces its current image.
 - Saves SVG, PNG, JPG and animated GIF
 - Seamless tiles that repeat horizontally, vertically or both
 - Built-in and custom palettes, gradients, rounded cells and even spacing
+- Points that you can move, add and delete with the mouse
 - Sweeps that turn one command into many variations or an animation
 - Repeatable: the same settings and seed always give the same image
 
@@ -116,6 +117,19 @@ type in a text field, these keys undo the typing instead.
 **Preview (right).** Large images are previewed at a reduced size but saved at
 full size. When a sweep is on, use **Play** or the slider to step through it.
 
+Edit the points directly in the preview:
+
+| Action | Mouse or key |
+| --- | --- |
+| Move a point | Drag anywhere inside its cell |
+| Add a point | Shift+click |
+| Delete the closest point | Option+click |
+| Show or hide the points | P |
+
+The points also show while you drag. They are only a guide and never appear in
+saved images. **Reset points** removes all of these edits. If P types a letter
+instead, click the preview first.
+
 **Saving.** Enter one or more file names under **Output**. The ending of each
 name sets its format. **…** opens a file dialog. Names without a folder are saved
 in the folder where you started the app; hover over **Save** to see which one it
@@ -147,6 +161,9 @@ It understands the usual terminal keys:
 | `--wrap` | Edges that join: `none`, `vertical`, `horizontal`, `torus` | `none` |
 | `--seed` | Random seed, a whole number | 1 |
 | `--evenness` | Cell spacing, from 0 (random) to 10 (honeycomb-like) | 0 |
+| `--move-points` | Points moved by hand, as `N:X:Y` | |
+| `--add-points` | Extra points, as `X:Y` | |
+| `--delete-points` | Numbers of the points to leave out | |
 | `--palette` | Comma-separated colors | 6 colors |
 | `--palette-name` | Built-in palette | |
 | `--palette-file` | TOML file with colors | |
@@ -221,6 +238,24 @@ At 0, the points are purely random, which gives cells of very different sizes.
 Higher values move them apart, up to nearly regular cells at 10. Fractions such
 as 1.5 work too.
 
+### Edited points
+
+The window writes these options for you when you edit points, but you can also
+type them. This moves point 12, adds two points and deletes points 3 and 17:
+
+```sh
+voronoi --move-points 12:340:210 --add-points 600:400,650.5:420 --delete-points 3,17 -o edited.png
+```
+
+Positions are in pixels from the top left corner. Random points are numbered from
+0. Edits apply after evenness, so an edited point stays exactly where you put it.
+Only cells near an edit can change color in the `random` color mode.
+
+Edits stay when you change other settings. With a different seed, size or density,
+the same numbers belong to different points, so you may want to use
+**Reset points**. Edits that do not fit, such as a position outside the canvas,
+have no effect, and an image always keeps at least one point.
+
 ### Borders and rounded cells
 
 A corner radius turns the cells into pebbles. The border color fills the space
@@ -269,6 +304,7 @@ Changing the palette or the borders never moves the cells.
 | --- | --- |
 | Width and height | 16,384 pixels each |
 | Points per image | 5,000,000 |
+| Points that the window can show | 20,000 |
 | Border width and corner radius | 1,000 pixels |
 | Frame time | 0.02 to 60 seconds |
 

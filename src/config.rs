@@ -73,6 +73,18 @@ pub struct Config {
     #[arg(long, default_value_t = 0.0)]
     pub evenness: f64,
 
+    /// Points moved by hand, e.g. "12:340:210" moves point 12 to x 340, y 210
+    #[arg(long, value_name = "N:X:Y", value_delimiter = ',')]
+    pub move_points: Vec<PointMove>,
+
+    /// Extra points, e.g. "340:210,50:60.5"
+    #[arg(long, value_name = "X:Y", value_delimiter = ',')]
+    pub add_points: Vec<Position>,
+
+    /// Numbers of the points to leave out, e.g. "3,17"; the first point is 0
+    #[arg(long, value_name = "N", value_delimiter = ',')]
+    pub delete_points: Vec<usize>,
+
     /// Comma-separated cell colors, e.g. "#264653,#2a9d8f"
     #[arg(
         long,
@@ -157,6 +169,64 @@ impl Wrap {
     pub fn y(self) -> bool {
         matches!(self, Wrap::Horizontal | Wrap::Torus)
     }
+}
+
+/// A place on the canvas, in pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Position {
+    pub x: f64,
+    pub y: f64,
+}
+
+impl FromStr for Position {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        let number = |v: &str| v.parse().ok().filter(|v: &f64| v.is_finite());
+        s.split_once(':')
+            .and_then(|(x, y)| Some((number(x)?, number(y)?)))
+            .map(|(x, y)| Position { x, y })
+            .ok_or_else(|| "expected X:Y, e.g. 340:210".into())
+    }
+}
+
+impl fmt::Display for Position {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{}:{}", self.x, self.y)
+    }
+}
+
+/// A new position for one of the random points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PointMove {
+    pub index: usize,
+    pub to: Position,
+}
+
+impl FromStr for PointMove {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        s.split_once(':')
+            .and_then(|(index, to)| Some((index.parse().ok()?, to.parse().ok()?)))
+            .map(|(index, to)| PointMove { index, to })
+            .ok_or_else(|| "expected N:X:Y, e.g. 12:340:210".into())
+    }
+}
+
+impl fmt::Display for PointMove {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{}:{}", self.index, self.to)
+    }
+}
+
+/// Identifies a point, whatever else is edited.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PointId {
+    /// Position among the random points.
+    Random(usize),
+    /// Position in `Config::add_points`.
+    Added(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -368,13 +438,22 @@ impl Config {
         if self.evenness != 0.0 {
             args.extend(["--evenness".into(), self.evenness.to_string()]);
         }
+        for (option, values) in [
+            ("--move-points", join(&self.move_points)),
+            ("--add-points", join(&self.add_points)),
+            ("--delete-points", join(&self.delete_points)),
+        ] {
+            // With "=", because positions typed by hand can be negative.
+            if !values.is_empty() {
+                args.push(format!("{option}={values}"));
+            }
+        }
         if let Some(name) = &self.palette_name {
             args.extend(["--palette-name".into(), name.clone()]);
         } else if let Some(file) = &self.palette_file {
             args.extend(["--palette-file".into(), file.to_string_lossy().into()]);
         } else {
-            let colors: Vec<String> = self.palette.iter().map(Color::to_string).collect();
-            args.extend(["--palette".into(), colors.join(",")]);
+            args.extend(["--palette".into(), join(&self.palette)]);
         }
         if self.color_by != ColorBy::Random {
             let name = self.color_by.to_possible_value().unwrap();
@@ -506,6 +585,44 @@ impl Config {
         ((self.density * area / 1e6).round() as usize).max(1)
     }
 
+    pub fn has_point_edits(&self) -> bool {
+        !(self.move_points.is_empty()
+            && self.add_points.is_empty()
+            && self.delete_points.is_empty())
+    }
+
+    pub fn move_point(&mut self, id: PointId, to: Position) {
+        match id {
+            PointId::Random(index) => {
+                match self.move_points.iter_mut().find(|m| m.index == index) {
+                    Some(earlier) => earlier.to = to,
+                    None => self.move_points.push(PointMove { index, to }),
+                }
+            }
+            PointId::Added(index) => {
+                if let Some(point) = self.add_points.get_mut(index) {
+                    *point = to;
+                }
+            }
+        }
+    }
+
+    pub fn delete_point(&mut self, id: PointId) {
+        match id {
+            PointId::Random(index) => {
+                self.move_points.retain(|m| m.index != index);
+                self.delete_points.push(index);
+            }
+            PointId::Added(index) => drop(self.add_points.remove(index)),
+        }
+    }
+
+    /// Whether both have the same points, apart from edits by hand.
+    pub fn same_unedited_points(&self, other: &Config) -> bool {
+        let key = |c: &Config| (c.density, c.width, c.height, c.wrap, c.seed, c.evenness);
+        key(self) == key(other)
+    }
+
     /// Number of images: every combination of the swept values.
     pub fn image_count(&self) -> u64 {
         self.sweep
@@ -556,6 +673,11 @@ impl Config {
     }
 }
 
+fn join(values: &[impl ToString]) -> String {
+    let values: Vec<String> = values.iter().map(ToString::to_string).collect();
+    values.join(",")
+}
+
 /// Parse the contents of a palette file.
 fn parse_palette(text: &str) -> Result<Vec<Color>, String> {
     #[derive(serde::Deserialize)]
@@ -582,6 +704,9 @@ mod tests {
             wrap: Wrap::Torus,
             seed: u64::MAX,
             evenness: 2.5,
+            move_points: vec!["3:10.25:20".parse().unwrap(), "0:0:0".parse().unwrap()],
+            add_points: vec!["-5:6".parse().unwrap(), "7.5:8".parse().unwrap()],
+            delete_points: vec![4, 1],
             palette: vec![Color([1, 2, 3]), Color([255, 0, 170])],
             palette_name: None,
             palette_file: None,
@@ -637,6 +762,11 @@ mod tests {
             "--palette-name coral-reef --palette '#fff'",
             "--palette-name coral-reef --palette-file a.toml",
             "--color-by nonsense",
+            "--move-points 1:2",
+            "--move-points=-1:2:3",
+            "--add-points 5",
+            "--add-points nan:5",
+            "--delete-points x",
             "--evenness 11",
             "--evenness nan",
             "--sweep evenness=5:11:1",
