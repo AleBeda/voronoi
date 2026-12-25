@@ -1,0 +1,17 @@
+THIRD-PARTY LICENSES
+
+The voronoi app contains the open-source components below. Each license text
+follows the components it applies to. Where a text has no copyright line filled
+in, the copyright belongs to the authors listed with the component.
+{{#each licenses}}
+
+================================================================================
+{{{name}}}
+
+Used by:
+{{#each used_by}}
+- {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}} ({{{crate.repository}}}){{/if}}{{#if crate.authors}}, by {{#each crate.authors}}{{#unless @first}}, {{/unless}}{{{this}}}{{/each}}{{/if}}
+{{/each}}
+
+{{{text}}}
+{{/each}}

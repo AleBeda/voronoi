@@ -313,3 +313,6 @@ version, such as `v0.1.0`. GitHub builds the app and creates a draft release.
 
 Licensed under either of [Apache License 2.0](LICENSE-APACHE) or
 [MIT license](LICENSE-MIT), at your option.
+
+The download also contains open-source components by other authors. Their
+licenses are in its `licenses` folder.

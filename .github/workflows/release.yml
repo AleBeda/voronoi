@@ -22,11 +22,19 @@ jobs:
       - run: rustup toolchain install stable --profile minimal
       - run: rustup default stable
       - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: Collect the third-party license notices
+        env:
+          ABOUT: cargo-about-0.9.3-aarch64-apple-darwin
+          SHA256: 45520df8680978a6e7c4023ace0e3f311c73efc208cd68e5a7f4ed4822fa0349
+        run: |
+          curl -fsSLO "https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/$ABOUT.tar.gz"
+          echo "$SHA256  $ABOUT.tar.gz" | shasum -a 256 -c
+          tar -xzf "$ABOUT.tar.gz"
+          PATH="$PWD/$ABOUT:$PATH" ./third-party-licenses.sh "$NAME/licenses"
       - run: cargo test --locked
       - name: Build for Apple silicon and Intel
         run: |
           cargo build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
-          mkdir "$NAME"
           lipo -create -output "$NAME/voronoi" \
             target/aarch64-apple-darwin/release/voronoi \
             target/x86_64-apple-darwin/release/voronoi
