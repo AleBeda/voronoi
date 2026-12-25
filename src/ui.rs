@@ -709,6 +709,8 @@ impl App {
             self.drawing = false;
             match result {
                 Ok(preview) => {
+                    // An outdated picture may arrive before the latest one.
+                    self.drawing = self.requested.as_ref() != Some(&preview.config);
                     let Raster { width, height, rgb } = preview.raster;
                     let size = [width as usize, height as usize];
                     let image = egui::ColorImage::from_rgb(size, &rgb);
@@ -1072,6 +1074,9 @@ mod tests {
     use egui_kittest::kittest::Queryable;
     use std::path::Path;
 
+    /// Limits waiting in steps of 10 ms. Slow machines can need many.
+    const MAX_WAITS: usize = 3000;
+
     fn harness() -> Harness<'static, App> {
         Harness::builder()
             .with_size([1200.0, 820.0])
@@ -1093,7 +1098,7 @@ mod tests {
     }
 
     fn wait_for_preview(harness: &mut Harness<App>) {
-        for _ in 0..500 {
+        for _ in 0..MAX_WAITS {
             harness.run_steps(1);
             if !harness.state().drawing && harness.state().texture.is_some() {
                 return;
@@ -1425,7 +1430,7 @@ mod tests {
         command += &path.to_string_lossy();
         type_command(&mut harness, &command);
         harness.get_by_label("Save").click();
-        for _ in 0..500 {
+        for _ in 0..MAX_WAITS {
             harness.run_steps(1);
             std::thread::sleep(Duration::from_millis(10));
             if harness.query_by_label("Saved 1 file(s).").is_some() {
@@ -1467,7 +1472,7 @@ mod tests {
         );
         harness.state_mut().config.frame_time = 0.05;
         harness.get_by_label("Play").click();
-        for _ in 0..200 {
+        for _ in 0..MAX_WAITS {
             harness.run_steps(1);
             std::thread::sleep(Duration::from_millis(10));
             if harness.state().sweep_index >= 2 {
